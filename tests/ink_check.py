@@ -157,7 +157,9 @@ def jobs(cases_path, out):
     # Rounds of 8 rows per agent with the drafter, and draws with a filter.
     rounds = lambda n, agents, new: run("san_rounds", p4[:n], [x[:20] for x in suf[:agents]], new, **guess, temperature=0.8, top_k=40)
     # Past 128 rows, past 256 keys in the prefix and in a tail, past 8 agents, and a prefix that is long enough for a snapshot.
-    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2), rounds(257, 9, 8), rounds(1300, 3, 2), kept("san_snap", p4[:600], 2)])
+    # The drafter has kernels for 1 agent, and for more than 16.
+    many = run("san_many", p4[:40], [x[i:][:2] for i in (0, 2) for x in suf[:16]][:17], 2, **guess)
+    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2), rounds(257, 9, 8), rounds(1300, 3, 2), rounds(40, 1, 2), many, kept("san_snap", p4[:600], 2)])
     write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
     write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
     two = [x[:2] for x in suf[:2]]
