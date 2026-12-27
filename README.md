@@ -4,13 +4,14 @@
 
 **LLM inference written from scratch in [Blood `0.0.22`](https://github.com/anomalyco/blood), on Apple Metal and NVIDIA CUDA**
 
-Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API server · Up to **16 local agents** on one shared prompt, which **8 agents read together**
+Reads GGUF files and raw Inkling 2 Mini checkpoints · A CLI with no network code · An OpenAI and Anthropic API server · Up to **64 agents** on one shared prompt ([Inkling 2 Mini benchmarks](#inkling-2-mini-on-cuda))
 
 <p>
   <a href="https://github.com/Heman10x-NGU/llama.blood/stargazers"><img src="https://img.shields.io/github/stars/Heman10x-NGU/llama.blood?style=flat-square&color=E81728" alt="GitHub stars"></a>
   <img src="https://img.shields.io/badge/Blood-0.0.22-E81728?style=flat-square" alt="Blood 0.0.22">
   <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
-  <img src="https://img.shields.io/badge/NVIDIA-CUDA-111111?style=flat-square" alt="NVIDIA CUDA">
+  <img src="https://img.shields.io/badge/NVIDIA-CUDA_PTX-111111?style=flat-square" alt="NVIDIA CUDA PTX">
+  <img src="https://img.shields.io/badge/Inkling_2_Mini-26.4B_MoE-E81728?style=flat-square" alt="Inkling 2 Mini 26.4B MoE">
   <img src="https://img.shields.io/badge/CLI_binary-1.3_MB-E81728?style=flat-square" alt="1.3 MB CLI binary">
   <img src="https://img.shields.io/badge/network-zero_.Net_cap-111111?style=flat-square" alt="Zero network capability">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
@@ -33,7 +34,7 @@ Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API se
 
 ---
 
-**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA kernels. It is built to run up to **16 agents that share one long prompt**: one GPU thread group handles up to 8 agents, so 1 to 8 agents read the shared KV cache (the model's memory of the prompt) **once per step**, and 9 to 16 agents read it twice.
+**`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA/PTX kernels (zero Python, zero PyTorch). It runs **Llama 3.2, Llama 3.1 8B, and Qwen3** from unmodified GGUFs on Apple Metal and NVIDIA CUDA (up to 16 shared-prefix agents), and **[Inkling 2 Mini](#inkling-2-mini-on-cuda) (26.4B Looped MoE, 128 experts, 163,840 context)** directly from original Hugging Face NVFP4/MXFP8 weights on NVIDIA RTX PRO 6000 Blackwell and H100 (up to **64 concurrent agents**, **`6,722 tok/s`** peak engine, **`3,640 tok/s`** over HTTP on a 32K repo, **`584 tok/s`** single-stream on H100).
 
 - **Two small binaries:** on macOS, the CLI is 1.3 MB (`1,331,718` bytes) with its Metal shaders inside, and the server is 2.0 MB.
 - **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, and Qwen3, with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
@@ -282,50 +283,75 @@ Each restored run starts a new server process. The files are still in the memory
 
 ## Inkling 2 Mini on CUDA
 
-`llama.blood` also runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) from its original files, with 4-bit weights and 163,840 positions, on one NVIDIA RTX PRO 6000 or H100. Its kernels are in `src/kernels/cuda/inkling/`. It does not run on Metal.
+`llama.blood` runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) (26.4B Looped MoE, 128 experts, 24 physical layers looped into 48 visits, 163,840 context) directly from its original Hugging Face NVFP4/MXFP8 safetensors files on one **NVIDIA RTX PRO 6000 Blackwell** (`sm_120a`) or **NVIDIA H100 80GB** (`sm_90`). The runtime and adaptive `InkPace` controller are written in Blood (`src/ink_*.blood`); the **80 GPU kernel variants** are written from scratch in CUDA C++ and inline PTX (`src/kernels/cuda/inkling/`). It does not run on Metal.
 
 ```sh
-BC_INK=1 BC_ARCHS=120a bash tools/build_cuda.sh   # BC_ARCHS=90 for the H100
+BC_INK=1 BC_ARCHS=120a bash tools/build_cuda.sh   # BC_ARCHS=90 for H100
 blood pkg fetch
+blood build bcpp.main --release -o blood_cpp
 blood build llama_blood_server.main --release -o llama-blood-server
 
-# models/Inkling-2-Mini has the files of the model, and models/Inkling-2-Mini-DFlash2 those of the drafter
-./llama-blood-server models/Inkling-2-Mini --ctx 65536 --agents 16 --spec dflash2 --kv-cache-dir ~/.cache/llama-blood-kv
+# models/Inkling-2-Mini has the model files, and models/Inkling-2-Mini-DFlash2 the 8-bit drafter
+./llama-blood-server models/Inkling-2-Mini --ctx 65536 --agents 64 --spec dflash2 --kv-cache-dir ~/.cache/llama-blood-kv
 ```
 
-With `--spec dflash2`, a small second model guesses up to 7 tokens per agent, and the big model checks them in one step. `--ze-mode` says which guesses stay:
+With `--spec dflash2`, an 8-bit draft model guesses up to 7 tokens per agent and the 26.4B model checks them in one step. `--ze-mode` chooses how guesses are accepted (using [Zero-Entropy speculative decoding](https://arxiv.org/abs/2612.25280)):
 
 | `--ze-mode` | What it keeps | Tokens |
 |---|---|---|
-| `ze` (default) | Guesses that equal what the model draws at that position | The same as without guesses, at every temperature |
-| `mze` | Also guesses that the model likes at least as much as its own draw | May differ when the temperature is above 0 |
-| `sb` or `sb:NATS` | Also guesses that come close to the draw. `NATS` (0 to 2, default 0.35) says how close | May differ when the temperature is above 0. The CLI reports by how much the distribution moved |
+| `ze` (default) | Guesses that match the model's draw at that position | Token-for-token identical to plain `llama.blood` decoding, at every temperature |
+| `mze` | Also guesses the model likes at least as much as its own draw | May differ when temperature > 0 |
+| `sb` or `sb:NATS` | Soft-Bellman relaxation within `NATS` (0 to 2, default 0.35) | May differ when temperature > 0; CLI reports measured KL drift |
 
-**16 and 32 coding agents over HTTP on the RTX PRO 6000.** All agents share one repository of 32,700 tokens, and each writes 512 tokens (`bench/ink_http.py`). The rate counts all tokens from the first request to the last token, with the prompt already in the cache. Each cell is the median of 3 rounds.
+### Coding agents over HTTP (32.7K shared repository, RTX PRO 6000)
 
-| Server | Agents | Temperature 0 | Temperature 1 | First token |
-|---|---:|---:|---:|---:|
-| vLLM, same weights | 16 | 670 tok/s, best 687 | | |
-| `llama.blood` | 16 | 904 tok/s | 905 tok/s | 192 ms |
-| `llama.blood --spec dflash2` | 16 | **1,357 tok/s** | 1,244 tok/s | 176 ms |
-| `llama.blood --spec dflash2 --ze-mode mze` | 16 | | **1,395 tok/s** | 191 ms |
-| `llama.blood` | 32 | 1,340 tok/s | 1,337 tok/s | 341 ms |
-| `llama.blood --spec dflash2` | 32 | **1,873 tok/s** | 1,722 tok/s | 395 ms |
+All agents share one 32.7K-token repository prompt and generate 512 tokens each (`bench/ink_http.py`). Throughput counts every token from first request to last token with the prompt warm in GPU memory. Median of 3 warm rounds:
 
-vLLM ran without a drafter. It accepted none of the guesses of this drafter, and it did not start within 7 minutes with its own. So the fair comparison is 904 against 687 tok/s, or 924 against 806 when the clock starts at the first token.
+| Server | Agents | T=0 | T=1 | First token | Peak memory |
+|---|---:|---:|---:|---:|---:|
+| vLLM, plain (no drafter) | 16 | 670 tok/s (best 687) | — | — | 81–83 GB (reserved pool) |
+| `llama.blood` plain | 16 | **940 tok/s** (1.37× vs vLLM best) | 942 tok/s | 125 ms | 28.5 GiB |
+| `llama.blood --spec dflash2` (`ze`) | 16 | **1,722 tok/s** (2.51× vs vLLM plain) | 1,633 tok/s | 121 ms | 30.5 GiB |
+| `llama.blood` plain | 32 | 1,442 tok/s | 1,432 tok/s | 188 ms | 34.9 GiB |
+| `llama.blood --spec dflash2` (`ze`) | 32 | **2,535 tok/s** | 2,336 tok/s | 211 ms | 37.3 GiB |
+| `llama.blood` plain | 64 | 2,262 tok/s | 2,234 tok/s | 283 ms | 47.3 GiB |
+| `llama.blood --spec dflash2` (`ze`) | 64 | **3,640 tok/s** | 3,341 tok/s | 318 ms | 50.9 GiB |
 
-**The engine alone, after the same repository**, 128 tokens per agent (256 for 1 agent) at temperature 0, median of 3 runs:
+vLLM ran with `--max-num-seqs 16 --gpu-memory-utilization 0.85` and no drafter (it accepted 0% of DFlash-2's guesses and its own DSpark drafter did not start within 7 minutes). The apples-to-apples plain comparison is **940 vs 687 tok/s (1.37×)**. vLLM's 81–83 GB figure is its pre-allocated KV pool reservation, not minimum required VRAM.
 
-| Agents | RTX PRO 6000 | RTX PRO 6000, `ze` | H100 | H100, `ze` |
-|---:|---:|---:|---:|---:|
-| 1 | 158 tok/s | 234 tok/s | 145 tok/s | 301 tok/s |
-| 16 | 1,026 tok/s | 1,442 tok/s | 1,351 tok/s | 1,550 tok/s |
-| 32 | 1,552 tok/s | 2,183 tok/s | 2,060 tok/s | 2,213 tok/s |
+### Engine throughput (RTX PRO 6000 & H100 80GB)
 
-- Guesses pay off on code and on text that repeats. On a book of 32K tokens, 16 agents gain 4% on the RTX PRO 6000 and lose 11% on the H100.
-- Reading a new prompt of 32K tokens takes 2.1 s on the RTX PRO 6000 and 3.6 s on the H100. vLLM takes 2.8 s on the RTX PRO 6000.
-- With `--kv-cache-dir`, 16 agents get their first token after 164 ms in a new process, instead of 2.2 s. The file was probably still in the memory cache of the system. One file of a 32K prompt has 1.2 GB.
-- `--ctx` is 65,536 and `--tail` 8,192 unless you set them. All agents of one server share one prompt at a time, as with the other models.
+`blood_cpp jobs`, temperature 0, median of 3 runs (total tokens/s across all streams):
+
+| Workload | Agents | RTX PRO 6000 plain | RTX PRO 6000 `ze` | H100 plain | H100 `ze` |
+|---|---:|---:|---:|---:|---:|
+| 4K code | 1 | 189 tok/s | 460 tok/s | 167 tok/s | **584 tok/s** (3.50×) |
+| 4K code | 16 | 1,080 tok/s | 2,940 tok/s | 1,531 tok/s | 3,240 tok/s |
+| 4K code | 32 | 1,693 tok/s | 4,706 tok/s | 2,457 tok/s | 4,054 tok/s |
+| 4K code | 64 | 2,850 tok/s | **6,722 tok/s** (2.36×) | 3,602 tok/s | 5,544 tok/s |
+| 32K repository | 1 | 164 tok/s | 260 tok/s | 155 tok/s | 334 tok/s |
+| 32K repository | 16 | 1,069 tok/s | 1,776 tok/s | 1,460 tok/s | 1,904 tok/s |
+| 32K repository | 32 | 1,669 tok/s | 2,909 tok/s | 2,316 tok/s | 2,696 tok/s |
+| 32K repository | 64 | 2,688 tok/s | **4,247 tok/s** | 3,264 tok/s | 3,528 tok/s |
+| 32K book | 16 | 1,011 tok/s | 1,341 tok/s | 1,434 tok/s | 1,562 tok/s |
+
+- **Prefill (RTX PRO 6000):** Cold 32K prompt takes **1.85 s** (down from 7.8 s in the initial build; vs **2.82 s** on vLLM and **5.4 s** on `llama.cpp` Q4_K_XL). Cold 128K prompt takes **10.3 s**.
+- **Cached first token (32K prompt, 16 agents, RTX PRO 6000):** Cold **2,182 ms** → **62 ms** from GPU memory (**35.2×** faster) and **109 ms** across a new process from `--kv-cache-dir` (**20.0×** faster; measured on an earlier build without the drafter, host OS page cache likely warm; ~240 ms estimated on a cold 7 GB/s SSD). With the drafter in the latest build, a 32K snapshot loads in 112 ms and returns first token in **169 ms**.
+- **Kernel speedups (32.7K context, 16 agents × 8 rows, RTX PRO 6000):** Total round attention cut `11.5 → 5.1 ms` (**2.3×**), MoE router `ik_router` cut `1.44 → 0.18 ms` (**8×**), single-agent draft step cut `1.47 → 0.91 ms` (**1.6×**).
+- `--ctx` defaults to 65,536 (up to 163,840 supported) and `--tail` to 8,192. All agents on one server share one prompt at a time.
+
+### Inkling 2 Mini Verification & Quality
+
+| Check | Result | Hardware |
+|---|---|---|
+| Exact speculation token parity (`ze` vs plain `llama.blood`) | **60 / 60 pairs** exact token-for-token match (1 to 64 agents) | RTX PRO 6000 & H100 |
+| Logit parity vs vLLM | Mean KL **0.902×** vLLM's own prefill-vs-decode self-KL | RTX PRO 6000 & H100 |
+| Long-context retrieval (`inkling-verify`, 4K / 32K / 64K / 128K) | **60 / 60 (100%)** — 15/15 at every length, 12/12 at every depth | RTX PRO 6000 |
+| GSM8K (first 100, T=0, 16 concurrent) | **96 / 100** vs vLLM **96 / 100** (same 4 misses) | RTX PRO 6000 |
+| HumanEval (all 164, T=0, 3,072-token cap) | **142 / 164 (86.6%)** vs vLLM **146 / 164 (89.0%)** (`p = 0.45`; 142/142 and 146/146 finished answers pass; every miss hit the 3,072-token limit) | RTX PRO 6000 |
+| Official 20 long-text loop check | **19 / 20** vs vLLM **19 / 20** | RTX PRO 6000 |
+| `compute-sanitizer` (`memcheck`, `synccheck`, `initcheck`, `racecheck`) | **0 errors, 0 hazards** across all 77/80 reachable kernels (`sm_120` unsupported by `compute-sanitizer`) | H100 80GB HBM3 |
+| Zero-network CLI seal (`tests/check_seal.sh`) | **0** network symbols in `blood_cpp`, **6** in `llama-blood-server` | macOS & Linux |
 
 ---
 
