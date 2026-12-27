@@ -1,0 +1,270 @@
+"""Inkling 2 Mini on a rented RTX PRO 6000. Run from the repo root:
+
+  modal run bench/modal_inkling.py::warm        build the images, no GPU
+  modal run bench/modal_inkling.py::fetch       the GGUF for the llama-server baseline, no GPU
+  modal run bench/modal_inkling.py::inventory   sizes and hashes of the cached model files, no GPU
+  modal run bench/modal_inkling.py::build       our binary with the Inkling kernels, the seal check, and the job lists, no GPU
+  modal run bench/modal_inkling.py::sh --cmd CMD  any command on the source tree, no GPU
+  modal run bench/modal_inkling.py::reference --stages probe,oracle,baseline     the vLLM image, on the GPU
+  modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,text,llama     our build and llama.cpp, on the GPU
+  modal run bench/modal_inkling.py::build_memcheck                               the same kernels for the H100, no GPU
+  modal run bench/modal_inkling.py::memcheck                                     compute-sanitizer, on an H100
+  modal run bench/modal_inkling.py::check --modes trace,teacher,greedy,shared    compares the results with the reference, no GPU
+
+GPU rules: one container, one job at a time, a timeout of 10 minutes, and every compile on a CPU. Each GPU
+job prints its seconds. Add them to GPU_BUDGET_LOG.md.
+"""
+import subprocess
+import time
+
+import modal
+
+CUDA_TAG = "12.9.1-devel-ubuntu24.04"
+BLOOD = "0.0.22"
+BLOOD_SHA256 = "f2189452575967f00d754e8a9c67dc6a915f9d8e8110b65514dcf52547e20b7b"
+LLAMA_TAG = "b13707"
+LLAMA_COMMIT = "6db905fd7330a1684474c418282effaf8f418a6a"
+# The nightly image just before vLLM commit 99bbe6c20f, the reference that notes/architecture.md reads.
+# None of the 18 commits between them touches vllm/models/inkling2.
+VLLM_IMAGE = "vllm/vllm-openai:nightly-20a55dfe0f4bf30a7a519990d9515922264f5772@sha256:85c83fc9cd95fbf87be576d9a1871fed9446eaeb749330a839076acd8cb4ea0e"
+GGUF = "Inkling-2-Mini-UD-Q4_K_XL.gguf"
+GGUF_URL = "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file"
+GPU = "RTX-PRO-6000"
+USD_PER_S = 0.00103
+MODEL = "/vol/models/Inkling-2-Mini"
+LIMIT = {"smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
+# llama.cpp on the same card: one stream and 4, 8, and 16 streams that share a prefix.
+LLAMA_BENCH = (f"cp /results/gguf/{GGUF} /tmp/m.gguf && nvidia-smi --query-gpu=memory.used --format=csv,noheader"
+               " && /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 4096 -ntg 128 -npl 1,1,4,8,16 -pps -kvu --output-format jsonl | tee /results/ours/llama_4k.jsonl"
+               " && /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 32768 -ntg 128 -npl 1,1,4,8,16 -pps -kvu --output-format jsonl | tee /results/ours/llama_32k.jsonl")
+
+app = modal.App("llama-blood-inkling")
+weights = modal.Volume.from_name("seppia-ze-vol").read_only()
+results = modal.Volume.from_name("inkling-bench-results", create_if_missing=True)
+VOLUMES = {"/vol": weights, "/results": results}
+
+
+def build_llama():
+    subprocess.run(
+        "cmake -S /llama -B /llama/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=120 -DGGML_NATIVE=OFF"
+        " -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined"
+        " && cmake --build /llama/build -j 32 --target llama-server llama-batched-bench llama-bench",
+        shell=True, check=True)
+
+
+base = (
+    modal.Image.from_registry(
+        f"nvidia/cuda:{CUDA_TAG}",
+        setup_dockerfile_commands=[
+            "RUN apt-get update && apt-get install -y --no-install-recommends git clang lld cmake curl xxd"
+            " python3 python3-pip binutils ca-certificates && ln -sf /usr/bin/python3 /usr/bin/python"
+        ],
+    )
+    .run_commands(
+        "pip install --break-system-packages numpy==2.3.5 safetensors==0.6.2",
+        f"curl -fsSL -o /tmp/blood.tgz https://github.com/anomalyco/blood/releases/download/v{BLOOD}/blood-{BLOOD}-linux-x86_64.tar.gz"
+        f" && echo '{BLOOD_SHA256}  /tmp/blood.tgz' | sha256sum -c -"
+        " && mkdir -p /opt/blood && tar -xzf /tmp/blood.tgz -C /opt/blood && rm /tmp/blood.tgz"
+        " && ln -s /opt/blood/blood /opt/blood/blood-dev /usr/local/bin/ && blood --version",
+    )
+)
+llama = base.run_commands(
+    f"git clone --depth 1 -b {LLAMA_TAG} https://github.com/ggml-org/llama.cpp /llama"
+    f" && test \"$(git -C /llama rev-parse HEAD)\" = {LLAMA_COMMIT}",
+).run_function(build_llama, cpu=32, memory=65536, timeout=1800)
+
+# The source tree as a mount, so an edit does not rebuild an image.
+dev = base
+for d in ("src", "gate0", "gate1", "server", "tests", "tools"):
+    dev = dev.add_local_dir(d, f"/src/{d}", ignore=["**/__pycache__", "fixtures", "**/kernels_fatbin.h", "**/kernels.fatbin"])
+for f in ("workspace.blood", "package.lock"):
+    dev = dev.add_local_file(f, f"/src/{f}")
+
+vllm = (
+    modal.Image.from_registry(VLLM_IMAGE, setup_dockerfile_commands=["RUN ln -sf $(command -v python3) /usr/local/bin/python && python --version"])
+    .entrypoint([])
+    .env({"VLLM_CACHE_ROOT": "/results/cache/vllm", "TRITON_CACHE_DIR": "/results/cache/triton", "HF_HUB_OFFLINE": "1",
+          "TRITON_HOME": "/results/cache", "VLLM_NO_USAGE_STATS": "1", "DO_NOT_TRACK": "1"})
+    .add_local_file("tests/ink_oracle.py", "/ink/ink_oracle.py", copy=True)
+)
+
+
+def run(cmd: str, want_code: int = 0, want_text: str = "") -> str:
+    """Runs CMD, shows its output as it comes, and raises when the exit code or the text is wrong."""
+    print(f"\n$ {cmd}", flush=True)
+    t = time.monotonic()
+    p = subprocess.Popen(["bash", "-c", cmd], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    lines = []
+    for line in p.stdout:
+        print(line, end="", flush=True)
+        lines.append(line)
+    code = p.wait()
+    print(f"[exit {code}, {time.monotonic() - t:.1f} s]", flush=True)
+    text = "".join(lines)
+    if code != want_code or want_text not in text:
+        raise RuntimeError(f"want exit {want_code} and {want_text!r}: {cmd}")
+    return text
+
+
+@app.function(image=llama, timeout=600)
+def warm_llama():
+    run("/llama/build/bin/llama-batched-bench --help | head -3; compute-sanitizer --version")
+
+
+@app.function(image=vllm, timeout=600, cpu=4, volumes=VOLUMES)
+def warm_vllm():
+    run(f"cd /tmp && CUDA_VISIBLE_DEVICES= python /ink/ink_oracle.py dry {MODEL} /results/cases.json /tmp/dry 2>&1", 0, "dry: PASS")
+
+
+@app.function(image=dev, timeout=600, cpu=8, volumes=VOLUMES)
+def build_probe():
+    run("cd /src && mkdir -p /results/bin && nvcc -O3 -std=c++17 -gencode arch=compute_120a,code=sm_120a -Isrc/kernels/cuda/inkling"
+        " tests/ink_probe.cu -o /results/bin/ink_probe && ls -la /results/bin")
+    results.commit()
+
+
+@app.function(image=dev, timeout=600, cpu=8, volumes=VOLUMES)
+def kernels(sass: str = ""):
+    """Compiles the Inkling kernels and prints the registers, shared memory, and spills of each, or the machine code of one."""
+    run("cd /src/src/kernels/cuda && for f in inkling/*.cu; do echo \"#include \\\"$f\\\"\"; done > /tmp/k.cu && nvcc -t4 -O3 -std=c++17 -Werror all-warnings"
+        " -I. -gencode arch=compute_120a,code=sm_120a -cubin -Xptxas -v -o /tmp/k.cubin /tmp/k.cu 2>&1 | grep -E 'error|warning|Compiling|Used|spill' && cp /tmp/k.cubin /results/bin/")
+    if sass:
+        run(f"cuobjdump -sass -fun {sass} /tmp/k.cubin | grep -E '^ +/\\*[0-9a-f]+\\*/' | sed -E 's/^ +//; s,/\\* 0x.*,,'")
+
+
+@app.function(image=dev, timeout=600, cpu=16, volumes=VOLUMES)
+def sh(cmd: str):
+    run(f"cd /src && {cmd}")
+
+
+@app.function(image=dev, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
+def build():
+    run("cd /src && blood pkg fetch && BC_INK=1 BC_ARCHS=120a bash tools/build_cuda.sh && blood build bcpp.main --release -o blood_cpp"
+        " && ./blood_cpp --version && mkdir -p /results/bin /results/jobs && cp blood_cpp /results/bin/ && bash tests/check_seal.sh", 0, "seal ok")
+    run("python3 -I /src/tests/ink_check.py jobs /results/cases.json /results/jobs && sha256sum /results/bin/blood_cpp")
+    results.commit()
+
+
+@app.function(image=base, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
+def compare(script: str, modes: list[str]):
+    open("/tmp/ink_check.py", "w").write(script)
+    for m in modes:
+        args = {"trace": "/results/oracle /results/ours", "teacher": f"/results/oracle /results/ours {MODEL} /results/cases.json", "greedy": "/results/oracle /results/ours",
+                "sublayers": "/results/oracle /results/ours sublayers", "rest": "/results/oracle /results/ours rest", "inject": "/results/oracle /results/inject"}
+        run(f"python3 -I /tmp/ink_check.py {'trace' if m in ('sublayers', 'rest') else m} {args.get(m, '/results/ours')}")
+    results.commit()
+
+
+@app.local_entrypoint()
+def check(modes: str = "trace,teacher,greedy"):
+    compare.remote(open("tests/ink_check.py").read(), modes.split(","))
+
+
+@app.local_entrypoint()
+def warm():
+    calls = [f.spawn() for f in (warm_llama, warm_vllm, build_probe)]
+    for c in calls:
+        c.get()
+
+
+@app.function(image=base, timeout=1800, volumes=VOLUMES)
+def fetch():
+    run(f"mkdir -p /results/gguf && cd /results/gguf && ([ -f {GGUF} ] || (curl -fsSL --retry 5 -o {GGUF}.part '{GGUF_URL}' && mv {GGUF}.part {GGUF}))"
+        f" && ls -la {GGUF} && sha256sum {GGUF}")
+    results.commit()
+
+
+@app.function(image=base, timeout=1800, cpu=8, volumes=VOLUMES)
+def inventory():
+    run(f"cd {MODEL} && ls -la . tiktoken && find . -maxdepth 2 -type f -size +0 -not -path './.cache/*' -print0 | xargs -0 -P 8 -n 1 sha256sum | sort -k 2"
+        " | tee /results/model_sha256.txt")
+    results.commit()
+
+
+@app.function(image=vllm, gpu=GPU, cpu=8, memory=65536, timeout=900, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def reference_gpu(stages: list[str]) -> float:
+    t = time.monotonic()
+    run("nvidia-smi --query-gpu=name,driver_version,memory.total,clocks.max.sm,clocks.max.mem,power.limit,pcie.link.gen.max --format=csv")
+    try:
+        for s in stages:
+            if s == "probe":
+                run("cp /results/bin/ink_probe /tmp/p && chmod +x /tmp/p && /tmp/p | tee /results/probe.json")
+            else:
+                run(f"cd /tmp && python /ink/ink_oracle.py {s} {MODEL} /results/cases.json /results/oracle 2>&1 | grep --line-buffered -v '^$'; exit ${{PIPESTATUS[0]}}", 0, f"{s}: PASS")
+    finally:
+        spent = time.monotonic() - t
+        print(f"GPU seconds: {spent:.0f}, about ${spent * USD_PER_S:.2f}", flush=True)
+        results.commit()
+    return spent
+
+
+@app.local_entrypoint()
+def reference(stages: str = "probe,oracle"):
+    print(f"reference: PASS, {reference_gpu.remote(stages.split(',')):.0f} s")
+
+
+@app.function(image=llama, gpu=GPU, cpu=8, memory=65536, timeout=600, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def ours_gpu(stages: list[str]) -> float:
+    t = time.monotonic()
+    try:
+        run("cp /results/bin/blood_cpp /tmp/ && chmod +x /tmp/blood_cpp && mkdir -p /results/ours && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
+        for s in stages:
+            check = " --check" if s == "smoke" else ""
+            if s == "text":
+                run(f"timeout 60 /tmp/blood_cpp info {MODEL} --inkling && timeout 60 /tmp/blood_cpp generate {MODEL} --inkling --chat --effort low --prompt 'What is the capital of France? Answer in one sentence.' -n 120", 0, "Paris")
+                run("printf 'Paris is the capital of France. Tokyo is the capital of Japan. Lima is the capital of Peru.\\nThe capital of' > /tmp/p.txt"
+                    " && echo '[\" Japan is\", \" Peru is\", \" France is\"]' > /tmp/s.json"
+                    f" && timeout 60 /tmp/blood_cpp agents {MODEL} --inkling --prefix /tmp/p.txt --suffixes /tmp/s.json -n 8", 0, "Tokyo")
+            elif s == "llama":
+                run(f"timeout 240 bash -c '{LLAMA_BENCH}'")
+            else:
+                # The time limit stops a kernel that hangs, before it costs 10 minutes of GPU time.
+                run(f"set -o pipefail; timeout {LIMIT.get(s, 60)} /tmp/blood_cpp jobs {MODEL} /results/jobs/{s}.json /results/ours --inkling{check} 2>&1 | tee /results/ours/{s}.jsonl"
+                    " | python3 -c 'import sys; [print(x[:420].rstrip(), flush=True) for x in sys.stdin]'")
+    finally:
+        spent = time.monotonic() - t
+        print(f"GPU seconds: {spent:.0f}, about ${spent * USD_PER_S:.2f}", flush=True)
+        results.commit()
+    return spent
+
+
+@app.local_entrypoint()
+def ours(stages: str = "smoke"):
+    print(f"ours: PASS, {ours_gpu.remote(stages.split(',')):.0f} s")
+
+
+@app.function(image=dev, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
+def build_memcheck():
+    """The same kernels for the H100, with the matrix instructions that it lacks in software."""
+    run("cd /src && blood pkg fetch && BC_INK=1 BC_ARCHS=90 bash tools/build_cuda.sh && blood build bcpp.main --release -o blood_cpp && cp blood_cpp /results/bin/blood_cpp_h100"
+        " && nvcc -O3 -std=c++17 -gencode arch=compute_90,code=sm_90 -Isrc/kernels/cuda/inkling tests/ink_probe.cu -o /results/bin/ink_probe_h100")
+    results.commit()
+
+
+@app.function(image=dev, gpu="H100", cpu=8, memory=65536, timeout=600, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def memcheck_gpu(tools: list[str]) -> float:
+    """compute-sanitizer over every Inkling kernel. It does not support the RTX PRO 6000 (tools of CUDA 12.9.1 and 13.5)."""
+    t = time.monotonic()
+    bad = []
+    try:
+        run("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && cp /results/bin/*_h100 /tmp/ && chmod +x /tmp/*_h100 && mkdir -p /results/memcheck")
+        run("/tmp/ink_probe_h100 mma", 0, '"mma_ok": true')
+        run("compute-sanitizer --tool memcheck --error-exitcode 9 /tmp/ink_probe_h100 oob 2>&1 | cut -c 1-200 | head -5; exit ${PIPESTATUS[0]}", 9, "Invalid __global__ read")
+        for tool in tools:
+            try:
+                run(f"timeout 260 compute-sanitizer --tool {tool} --error-exitcode 9 /tmp/blood_cpp_h100 jobs {MODEL} /results/jobs/{tool}.json /results/memcheck --inkling"
+                    f" > /results/memcheck/{tool}.log 2>&1; r=$?; cut -c 1-420 /results/memcheck/{tool}.log | (head -30; echo ...; tail -6); exit $r", 0, " 0 errors" if tool != "racecheck" else "0 hazards displayed (0 errors, 0 warnings)")
+            except RuntimeError as e:
+                bad.append(f"{tool}: {e}")
+    finally:
+        spent = time.monotonic() - t
+        print(f"GPU seconds: {spent:.0f}, about ${spent * 0.00129:.2f}", flush=True)
+        results.commit()
+    if bad:
+        raise RuntimeError("\n".join(bad))
+    return spent
+
+
+@app.local_entrypoint()
+def memcheck(tools: str = "memcheck,synccheck,racecheck,initcheck"):
+    print(f"{tools}: PASS, {memcheck_gpu.remote(tools.split(',')):.0f} s")
