@@ -1,6 +1,8 @@
 """Checks the Inkling 2 Mini forward pass against the reference that tests/ink_oracle.py wrote. No GPU.
 
   ink_check.py jobs    CASES.json JOBS_DIR            writes the job lists for `blood_cpp jobs --inkling`
+  ink_check.py draft_jobs CASES.json OUT_DIR JOBS_DIR   writes those for tests/ink_draft_check.py, from the results of `speed`
+                                                      and `parity`
   ink_check.py inject  REF_DIR INJECT_DIR             writes the reference inputs of every visit for the job `sublayers`
   ink_check.py trace   REF_DIR OUT_DIR [NAME]         every visit of 64 tokens: relative error of each sublayer. With NAME
                                                       sublayers, each one got the reference inputs
@@ -10,6 +12,8 @@
   ink_check.py greedy  REF_DIR OUT_DIR                20 prompts of 128 greedy tokens
   ink_check.py shared  OUT_DIR                        shared prefix against private copies
   ink_check.py replay  OUT_DIR                        replayed CUDA graphs against single launches
+  ink_check.py rollback OUT_DIR                       rounds with wrong guesses against one token at a time
+  ink_check.py spec    OUT_DIR [NAME]                 speculation against plain steps: the same tokens, and the speed
   ink_check.py snap    OUT_DIR                        a prefix from a snapshot against one that was just read
 
 OUT_DIR has what the jobs wrote, and NAME.jsonl with their output lines.
@@ -51,9 +55,27 @@ def lines(path):
     return [json.loads(x) for x in open(path) if x.startswith("{")]
 
 
+JOB = dict(op="run", name="", inject="", ids=[], prefix=[], suffixes=[], n=0, private_kv=False, logits=False, profile=0, times=False, snaps="", temperature=0.0, top_k=0, top_p=1.0, min_p=0.0, seed=0, spec="", width=0, noise=0.5)
+
+
+def draft_jobs(cases_path, ours, out):
+    """Texts for the tests of the drafter: prompts, and what the model wrote after them in the lists `speed` and `parity`."""
+    c, runs = json.load(open(cases_path)), {x["name"]: x for n in ("speed", "parity") for x in lines(f"{ours}/{n}.jsonl") if x["op"] == "run"}
+    texts = {f"taps_{k}{i}": (c[f"prefix_{k}"] + c["suffixes"][i], runs[f"{k}_c4"]["tokens"][i]) for k in ("4k", "32k") for i in range(4)}
+    texts |= {f"taps_g{i}": (c["greedy"][i], runs[f"greedy{i}"]["tokens"][0]) for i in range(20)}
+    whole = {k: p + t for k, (p, t) in texts.items()}
+    draft = {**JOB, "op": "draft", "n": 8, "seed": 11}
+    after = lambda k: {**draft, "name": f"after_{k}", "prefix": c[f"prefix_{k}"], "suffixes": [whole[f"taps_{k}{i}"][len(c[f"prefix_{k}"]):-cut] for i in range(4) for cut in (1, 30, 64, 100)]}
+    short = [whole[f"taps_g{i}"][:-(5 * i + 1)] for i in range(16)]
+    json.dump([{**JOB, "op": "hidden", "name": k, "ids": x, "n": 2300} for k, x in whole.items()], open(f"{out}/taps.json", "w"))
+    json.dump({k: len(p) for k, (p, _) in texts.items()}, open(f"{out}/taps_meta.json", "w"))
+    json.dump([after("4k"), after("32k"), {**draft, "name": "short", "suffixes": short}], open(f"{out}/draft.json", "w"))
+    print("taps", len(whole), "jobs, draft 3 jobs")
+
+
 def jobs(cases_path, out):
     c = json.load(open(cases_path))
-    base = dict(op="run", name="", inject="", ids=[], prefix=[], suffixes=[], n=0, private_kv=False, logits=False, profile=0, times=False, snaps="")
+    base = JOB
     job = lambda **k: {**base, **k}
     run = lambda name, prefix, suffixes, n, **k: job(name=name, prefix=prefix, suffixes=suffixes, n=n, **k)
     os.makedirs(out, exist_ok=True)
@@ -81,12 +103,30 @@ def jobs(cases_path, out):
     # A private copy of the prefix goes through the kernel for many rows of one stream, and a shared one through leaves.
     # A prefix that is saved, loaded in the next process, and loaded for a longer prefix. Then its file is damaged.
     more = p32 + p4[:300]
-    kept = lambda name, prefix, n: run(name, prefix, suf[:n], 32, snaps="/tmp/snaps")
+    guess = {"spec": "ze", "width": 8, "noise": 0.5}
+    kept = lambda name, prefix, n: run(name, prefix, suf[:n], 32, snaps="/tmp/snaps", **guess)
     write("snap", [kept("cold_c16", p32, 16)])
-    write("snap_warm", [kept("warm_c16", p32, 16), kept("warm_c1", p32, 1), run("more_plain", more, suf[:2], 32), kept("more_kept", more, 2)])
+    write("snap_warm", [kept("warm_c16", p32, 16), kept("warm_c1", p32, 1), run("more_plain", more, suf[:2], 32, **guess), kept("more_kept", more, 2)])
     write("snap_damaged", [kept("damaged_c16", p32, 16)])
     write("shared", [run(f"{m}_c{n}", p4[:3000], suf[:n], 48, private_kv=m == "private") for n in (1, 2, 4, 8, 16) for m in ("private", "shared")]
-          + [run("long_private_c1", p32, suf[:1], 32, private_kv=True)] + [run(f"long_c{n}", p32, suf[:n], 32) for n in (1, 6, 16)])
+          + [run("long_private_c1", p32, suf[:1], 32, private_kv=True)] + [run(f"long_c{n}", p32, suf[:n], 32) for n in (1, 6, 16)]
+          # The last step of a shared prefix of 4,096 tokens has 86 rows, and a private copy goes in steps of other sizes.
+          + [run("4k_private_c1", p4, suf[:1], 32, private_kv=True)] + [run(f"4k_c{n}", p4, suf[:n], 32) for n in (1, 6, 16)])
+    # Guesses that are wrong on purpose. The result must be the one without guesses, bit for bit.
+    back = lambda name, prefix, agents, t: job(op="rollback", name=name, prefix=prefix, suffixes=suf[:agents], n=64, temperature=t, seed=7)
+    write("rollback", [back(f"{k}_c{n}_t{t}", p, n, t) for k, p, n, t in (("4k", p4, 1, 0.8), ("4k", p4, 4, 0.0), ("4k", p4, 16, 1.0), ("32k", p32, 1, 0.0), ("32k", p32, 16, 0.0), ("32k", p32, 16, 0.8))])
+    # Speculation: every mode must give the tokens of the plain run, except mze.
+    def spec(name, p, n, t, *modes, **filters):
+        go = lambda tag, **k: run(f"{name}_c{n}_t{t}_{tag}", p, suf[:n], 128, temperature=t, seed=11, **filters, **k)
+        return [go("plain")] + [go(f"{m}_w{w}_n{noise}", spec=m, width=w, noise=noise) for m, w, noise in modes]
+    ze = [("ze", w, 0.5) for w in (2, 4, 8, 0)]
+    write("spec", spec("4k", p4, 1, 0.0, *ze) + spec("4k", p4, 4, 0.0, ze[2], ze[3]) + spec("4k", p4, 16, 0.0, *ze) + spec("32k", p32, 1, 0.0, ze[2], ze[3]) + spec("32k", p32, 16, 0.0, *ze))
+    drawn = [("ze", 8, 0.0), ("ze", 8, 0.5), ("ze", 8, 1.0), ("ze", 0, 0.5), ("mze", 8, 0.0), ("mze", 8, 0.5), ("mze", 8, 1.0), ("mze", 0, 0.5)]
+    few = drawn[1:2] + drawn[3:4]
+    # With this min_p the host draws from all tokens, with noise that it computes in 64 bits. It must draw what the GPU does.
+    host = run("4k_c1_t0.8_host", p4, suf[:1], 128, temperature=0.8, seed=11, min_p=1e-37)
+    write("spec_drawn", spec("4k", p4, 1, 0.8, *drawn)[:1] + [host] + spec("4k", p4, 1, 0.8, *drawn) + spec("4k", p4, 16, 0.8, *drawn)
+          + spec("usual", p4, 4, 0.7, *few, top_k=40, top_p=0.95, min_p=0.05) + spec("top_p", p4, 4, 1.0, *few, top_p=0.9))
     fill = lambda n: job(op="hidden", name="san_fill", ids=p4[:n], logits=True)
     private = lambda n, agents: run("san_private", p4[:n], suf[:agents], 2, private_kv=True)
     # Past 128 rows, past 256 keys in the prefix and in a tail, and past 8 agents.
@@ -238,8 +278,8 @@ def shared(out, name="shared"):
         solo = ours["private_c1"]["tokens"][0] == x["tokens"][0]
         bad += not same or not solo
         print(f"{k}: tokens equal to private {same}, largest margin gap {gap:.6f}, agent 0 equal to C=1 {solo}")
-    solo = ours["long_private_c1"]
-    for k in ("long_c1", "long_c6", "long_c16"):
+    for k in ("long_c1", "long_c6", "long_c16", "4k_c1", "4k_c6", "4k_c16"):
+        solo = ours[k.split("_")[0] + "_private_c1"]
         same = ours[k]["tokens"][0] == solo["tokens"][0] and ours[k]["margins"][0] == solo["margins"][0]
         bad += not same
         print(f"{k}: tokens and margins of agent 0 equal to a private copy {same}")
@@ -251,12 +291,51 @@ def snap(out):
     same = lambda a, b, n: r[a]["tokens"][:n] == r[b]["tokens"][:n] and r[a]["margins"][:n] == r[b]["margins"][:n]
     ok = same("cold_c16", "warm_c16", 16) and same("cold_c16", "warm_c1", 1) and same("cold_c16", "damaged_c16", 16) and same("more_plain", "more_kept", 2)
     got = {k: (r[k]["restored"], r[k]["saved"]) for k in ("cold_c16", "warm_c16", "warm_c1", "more_kept", "damaged_c16")}
+    # Rounds of the same width keep the same guesses, so the drafter's part of the snapshot was right too.
+    ok = ok and r["cold_c16"]["kept"] == r["warm_c16"]["kept"] > 0 and r["more_plain"]["kept"] == r["more_kept"]["kept"]
     ok = ok and got == {"cold_c16": (0, True), "warm_c16": (32768, False), "warm_c1": (32768, False), "more_kept": (32768, True), "damaged_c16": (0, True)}
     for k, x in r.items():
         print(f"{k}: prefix {x['prefix_ms']:.0f} ms, first token of all agents after {x['prefix_ms'] + x['first_ms']:.0f} ms, save {x.get('save_ms', 0):.0f} ms")
     cold, warm = (r[k]["prefix_ms"] + r[k]["first_ms"] for k in ("cold_c16", "warm_c16"))
     print(f"16 agents after {r['cold_c16']['prefix']} shared tokens: {cold:.0f} ms cold, {warm:.0f} ms from the file ({cold / warm:.1f} times), {r['warm_c16']['first_ms']:.0f} ms from memory ({cold / r['warm_c16']['first_ms']:.1f} times)")
     print("snap:", "PASS" if ok else "FAIL", got)
+
+
+def rollback(out):
+    bad = 0
+    for x in lines(f"{out}/rollback.jsonl"):
+        if x["op"] != "rollback":
+            continue
+        bad += not x["same"]
+        print(f"{x['name']}: {'same bits' if x['same'] else 'FAIL'}, plain step {x['plain_ms']:.2f} ms")
+        for wrong in (0, 30, 100):
+            r = [y for y in x["rounds"] if y["wrong"] == wrong]
+            print(f"  {wrong:3d}% wrong:", ", ".join(f"width {y['width']}: {y['rounds']} rounds of {y['ms']:.2f} ms{'' if y['same'] else ' DIFFERENT'}" for y in r))
+    print("rollback:", "PASS" if not bad else "FAIL")
+
+
+def spec(out, jobs, name="spec"):
+    r = [x for x in lines(f"{out}/{name}.jsonl") if x["op"] == "run"]
+    asked = [x["name"] for x in json.load(open(f"{jobs}/{name}.json"))]
+    bad = int(asked != [x["name"] for x in r])
+    print(f"{len(r)} of {len(asked)} jobs ran")
+    for x in r:
+        speed = x["agents"] * len(x["tokens"][0]) / x["decode_ms"] * 1e3
+        if x["name"].endswith("_host"):
+            same = x["tokens"] == plain["tokens"]
+            bad += not same
+            print(f"  the host draws the same tokens from whole rows: {same}, step {x['step_ms']:.2f} ms")
+            continue
+        if "spec" not in x:
+            plain, base = x, speed
+            print(f"{x['name']}: {speed:.0f} tok/s, step {x['step_ms']:.2f} ms")
+            continue
+        same = x["tokens"] == plain["tokens"] and x["margins"] == plain["margins"]
+        bad += x["spec"] == "ze" and not same
+        lanes = x["agents"]
+        print(f"  {x['spec']} width {x['width'] or 'auto'} {x['name'].split('_')[-1]}: {speed:5.0f} tok/s ({speed / base:.2f} times), {x['steps']} rounds of {x['step_ms']:.2f} ms, draft {x['draft_ms'] / x['steps']:.2f} ms,"
+              f" {len(x['tokens'][0]) * lanes / x['steps'] / lanes:.2f} tokens per agent and round, {x['kept']} of {x['guessed']} guesses kept, {'same tokens' if same else 'other tokens' + (' FAIL' if x['spec'] == 'ze' else '')}")
+    print(f"{name}:", "PASS" if not bad else "FAIL")
 
 
 def replay(out):
@@ -267,17 +346,19 @@ def replay(out):
 
 
 KERNELS = ("ctrl_down_t1 ctrl_down_t4 ctrl_up_t1 ctrl_up_t8 ctrl_blend mlp_down_t1 mlp_down_t4 mlp_up_t1 mlp_up_t8 mlp_blend proj_t1 proj_t4 proj_t8 pro shared wide own run merge "
-           "wo_t1 wo_t4 wo_t8 mid router_t1 router_t4 router_t8 route group_8 group_32 up_t1 up_t4 act down_t1 down_t4 sum post post_summed fetch_next fetch_down proj_qkv_t1 proj_gate_t1 proj_qkv_t4 proj_gate_t4 "
-           "embed head_t1 head_t4 head_t8 argmax").split()
+           "wo_t1 wo_t4 wo_t8 mid router_t1 router_t4 router_t8 route group_8 group_32 up_t1 up_t4 act down_t1 down_t4 sum post post_summed fetch_next fetch_down proj_qkv_t1 proj_gate_t1 proj_qkv_t4 proj_gate_t4 history "
+           "embed head_t1 head_t4 head_t8 argmax d_fc_t1 d_fc_t4 d_fc_t8 d_context d_kv_t1 d_kv_t4 d_kv_t8 d_keep top "
+           "D_coef_t1 D_coef_t4 D_coef_t8 D_mix D_qkv_t1 D_qkv_t4 D_qkv_t8 D_keep D_attn D_o_t1 D_o_t4 D_o_t8 D_add D_mcoef_t1 D_mcoef_t4 D_mcoef_t8 D_mmix "
+           "D_up_t1 D_up_t4 D_up_t8 D_act D_down_t1 D_down_t4 D_down_t8 D_madd D_open D_hid D_top D_walk").split()
 
 
 def times(out, *names):
     """Where the time of a replayed step goes, from the clock stamps of a build with BC_INK_TIMES=1. Mean microseconds per
     kernel in layers with all keys and with a window, and the time without any kernel before it."""
     for name in names:
-        t = np.fromfile(f"{out}/times_{name}.times", np.uint64).reshape(64, 48, 2)
+        t = np.fromfile(f"{out}/times_{name}.times", np.uint64).reshape(96, 48, 2)
         t[:, :, 0] = np.where(t[:, :, 1] > 0, ~t[:, :, 0], 0)
-        ran = sorted((int(t[k, v, 0]), int(t[k, v, 1]), k, v) for k in range(64) for v in range(48) if t[k, v, 1])
+        ran = sorted((int(t[k, v, 0]), int(t[k, v, 1]), k, v) for k in range(96) for v in range(48) if t[k, v, 1])
         total, end = ran[-1][1] - ran[0][0], ran[0][0]
         rows = {}
         for a, b, k, v in ran:
@@ -296,4 +377,4 @@ def times(out, *names):
 
 
 if __name__ == "__main__":
-    {"jobs": jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay, "snap": snap, "times": times}[sys.argv[1]](*sys.argv[2:])
+    {"jobs": jobs, "draft_jobs": draft_jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay, "rollback": rollback, "spec": spec, "snap": snap, "times": times}[sys.argv[1]](*sys.argv[2:])

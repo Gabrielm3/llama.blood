@@ -143,7 +143,7 @@ typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; 
 // graph, and from then on one call launches all of it. In a graph, the kernels between two barriers run at
 // the same time. The list is compared as bytes, so a node has no padding and unused bytes are zero.
 // No kernel waits for ik_fetch, which only warms the L2 cache: its nodes have BC_SIDE in `group`.
-enum { BC_ARG_BYTES = 160, BC_GRAPHS = 4 };
+enum { BC_ARG_BYTES = 160, BC_GRAPHS = 16 };
 #define BC_SIDE 0x80000000u
 typedef struct {
     CUfunction fn;
@@ -402,13 +402,18 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
 }
 // The Inkling 2 kernels take 3 buffers and InkGeo. Their block sizes, from kernels/cuda/inkling/*.cu.
 static const struct { const char *name; uint32_t block; } bc_ink[] = {
-    {"ik_pack", 256}, {"ik_pack_check", 256}, {"ik_layout", 256}, {"ik_snap", 256}, {"ik_embed", 288}, {"ik_mid", 288}, {"ik_sum", 288}, {"ik_post", 288},
+    {"ik_pack", 256}, {"ik_pack_check", 256}, {"ik_layout", 256}, {"ik_snap", 256}, {"ik_embed", 288}, {"ik_mid", 288}, {"ik_sum", 288}, {"ik_post", 288}, {"ik_history", 256},
     {"ik_ctrl_down_t1", 256}, {"ik_ctrl_down_t4", 256}, {"ik_ctrl_up_t1", 128}, {"ik_ctrl_up_t8", 128}, {"ik_ctrl_blend", 288},
     {"ik_proj_t1", 128}, {"ik_proj_t4", 128}, {"ik_proj_t8", 128}, {"ik_wo_t1", 128}, {"ik_wo_t4", 128}, {"ik_wo_t8", 128},
     {"ik_router_t1", 128}, {"ik_router_t4", 128}, {"ik_router_t8", 128}, {"ik_head_t1", 128}, {"ik_head_t4", 128}, {"ik_head_t8", 128},
     {"ik_pro", 128}, {"ik_attn_shared", 128}, {"ik_attn_wide", 128}, {"ik_attn_own", 128}, {"ik_attn_run", 256}, {"ik_merge", 96},
     {"ik_route", 288}, {"ik_group", 512}, {"ik_act", 160}, {"ik_up_nv4_t1", 128}, {"ik_up_nv4_t4", 128}, {"ik_up_mx8_t1", 128}, {"ik_up_mx8_t4", 128},
     {"ik_down_nv4_t1", 128}, {"ik_down_nv4_t4", 128}, {"ik_down_mx8_t1", 128}, {"ik_down_mx8_t4", 128}, {"ik_fetch", 64}, {"ik_argmax", 256},
+    {"ik_d_fc_t1", 128}, {"ik_d_fc_t4", 128}, {"ik_d_fc_t8", 128}, {"ik_d_context", 288}, {"ik_d_kv_t1", 128}, {"ik_d_kv_t4", 128}, {"ik_d_kv_t8", 128}, {"ik_d_keep", 128},
+    {"ik_d_open", 288}, {"ik_d_mix", 288}, {"ik_d_act", 288}, {"ik_d_add", 288}, {"ik_d_attn", 256}, {"ik_d_top", 256}, {"ik_top", 256}, {"ik_d_walk", 256}, {"ik_d_hid_t4", 128},
+    {"ik_d_coef_t1", 128}, {"ik_d_coef_t4", 128}, {"ik_d_coef_t8", 128}, {"ik_d_qkv_t1", 128}, {"ik_d_qkv_t4", 128}, {"ik_d_qkv_t8", 128},
+    {"ik_d_o_t1", 128}, {"ik_d_o_t4", 128}, {"ik_d_o_t8", 128}, {"ik_d_up_t1", 128}, {"ik_d_up_t4", 128}, {"ik_d_up_t8", 128},
+    {"ik_d_down_t1", 128}, {"ik_d_down_t4", 128}, {"ik_d_down_t8", 128},
 };
 // Maps each kernel name to its parameter-vs-buffer bitmask and required block geometry (matches common.cuh).
 static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t *words_mask,

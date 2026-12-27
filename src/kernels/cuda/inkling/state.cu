@@ -10,8 +10,6 @@ namespace ik {
 
 constexpr float QUERY_SCALE = 1.0f / 48.0f; // 2304^-0.5
 
-static __device__ __forceinline__ float rms_inv(float sum_sq) { return rsqrt_a(add(__fdiv_rn(sum_sq, (float)D), 1e-6f)); }
-
 // out[q] is the sum of x[i] over the sources i < n, each divided by its RMS and weighted by a softmax over
 // (query q * x[i]) / RMS. sh is shared, (N + N * Q) * 9 floats.
 template <uint32_t N, uint32_t Q>
@@ -57,27 +55,6 @@ static __device__ __forceinline__ void depth_mix(const float (*x)[8], uint32_t n
 #pragma unroll
             for (uint32_t i = 0; i < N; i++) t = i < n ? fmaf(l[i], x[i][k], t) : t;
             out[q][k] = mul(t, scale);
-        }
-    }
-}
-
-// y[q] /= RMS(y[q]), then times weight[q].
-template <uint32_t Q> static __device__ __forceinline__ void rms_norm(float (*y)[8], const float (*weight)[8], float *sh) {
-    float v[Q];
-#pragma unroll
-    for (uint32_t q = 0; q < Q; q++) {
-        v[q] = 0;
-#pragma unroll
-        for (uint32_t k = 0; k < 8; k++) v[q] = fmaf(y[q][k], y[q][k], v[q]);
-    }
-    block_sum<Q>(v, sh);
-#pragma unroll
-    for (uint32_t q = 0; q < Q; q++) {
-        const float inv = rms_inv(v[q]);
-#pragma unroll
-        for (uint32_t k = 0; k < 8; k++) {
-            y[q][k] = mul(y[q][k], inv);
-            if (weight) y[q][k] = mul(y[q][k], weight[q][k]);
         }
     }
 }
@@ -262,6 +239,26 @@ extern "C" __global__ __launch_bounds__(288) void ik_sum(IK_ARGS) {
     store8((bf16 *)(a + A_MOUT) + (uint64_t)row * D + 8 * threadIdx.x, sum);
 }
 
+// The convolution history of a step with more than 13 rows of a stream. The history is a ring of 16 positions, so the last rows
+// of such a step can take the places that its first 3 rows read. grid (rows from the last one down); block 256
+extern "C" __global__ void ik_history(IK_ARGS) {
+    using namespace ik;
+    const Timed timed(s, c);
+    const uint32_t n_rows = ((const InkStep *)s)->n_rows, row = n_rows - 1 - blockIdx.x;
+    if (blockIdx.x >= n_rows) return;
+    const InkRow r = rows_of(s)[row];
+    if (!(r.flags & KEEP_LATER)) return;
+    static_assert(P_V == P_K + 1024 && STREAM_V == STREAM_K + 1024 && STREAM_ATTN == 2048 && CONV_WIDTH <= 8 * 1024, "the order of the streams");
+    const bf16 *kv = (const bf16 *)(a + A_PROJ) + (uint64_t)row * P_ALL + P_K;
+    const bf16 *wo = (const bf16 *)(a + A_WO) + (uint64_t)row * D, *sums = (const bf16 *)(a + A_MOUT) + (uint64_t)row * D;
+    bf16 *hist = conv_at(geo, a, Visit(c.chunk & 0xFFFFu).v, r, r.pos);
+#pragma unroll
+    for (uint32_t k = 0; k < 4; k++) {
+        const uint32_t at = 8 * (threadIdx.x + 256 * k);
+        if (at < CONV_WIDTH) *(uint4 *)(hist + at) = *(const uint4 *)(at < STREAM_ATTN ? kv + at : at < STREAM_MLP ? wo + at - STREAM_ATTN : sums + at - STREAM_MLP);
+    }
+}
+
 // After the experts: their sum, its convolution, the residual update, and the inputs of the next visit or the
 // final hidden state. chunk >> 16 is 1 when ik_sum ran. grid (rows); block 288
 extern "C" __global__ __launch_bounds__(288) void ik_post(IK_ARGS) {
@@ -313,6 +310,9 @@ extern "C" __global__ __launch_bounds__(288) void ik_post(IK_ARGS) {
         run[k] = round_bf(add(old, out[k]));
     }
     store8(stack_at(a, n, v.pass, row) + col, run);
+    // The drafter reads the running block after visits 4, 22, and 40, and the final hidden state.
+    bf16 *tap_out = (bf16 *)(a + A_TAP) + (uint64_t)row * 4 * D + col;
+    if (geo.draft && (v.v == 4 || v.v == 22 || v.v == 40)) store8(tap_out + v.v / 18 * D, run);
 #pragma unroll
     for (uint32_t i = 0; i < 5; i++)
 #pragma unroll
@@ -330,6 +330,7 @@ extern "C" __global__ __launch_bounds__(288) void ik_post(IK_ARGS) {
 #pragma unroll
         for (uint32_t q = 0; q < 3; q++)
             if (q < nq) store8(stream_at<bf16>(a, A_XIN, q, row, D) + col, y[q]);
+        if (last && geo.draft) store8(tap_out + 3 * D, y[0]);
     }
 }
 

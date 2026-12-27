@@ -1,0 +1,261 @@
+/// Speculative decoding for Inkling 2 Mini. A round guesses up to 7 tokens per agent and checks them in one step of the model: row
+/// i of an agent has the token before guess i, so its logits say what the model itself draws there. The guesses up to the first
+/// wrong one stay, and the model's own token comes after them.
+///
+/// The model draws with noise that depends on the seed and the position alone (`InkGraph.sample`). So rounds give the same
+/// tokens as one step after another, whatever the guesses were, also at temperatures above 0. Nothing has to be undone after a
+/// wrong guess: all caches are addressed by position, a row reads only positions up to its own, and the next round writes the
+/// rejected positions again.
+namespace bcpp
+
+/// One agent. `token` is its last token, at position `pos`, which has not been through the model yet. `room` is how many tokens
+/// it may still make. At 0 it takes no part in a round.
+@derive(Copy)
+pub struct InkLane { pub agent: u32, pub token: u32, pub pos: u64, pub room: u64 }
+
+/// How rounds guess: not at all, so that the tokens stay those of the model, or `Lax`, which also keeps a guess that the model
+/// likes at least as much as its own draw. Lax shifts the distribution to likelier tokens, and changes nothing at temperature 0.
+@derive(Copy)
+pub enum InkSpec { Off, Exact, Lax }
+
+/// What a round costs and what guesses are worth, measured while it runs. With these it checks as many guesses as pay off.
+pub struct InkPace {
+    /// Milliseconds of a step with 1, 2, 4 to 128 rows, and of a step of the drafter.
+    cost: [f64; 8]
+    draft: f64
+    /// By place: how many guesses stayed, and how many the drafter promised. Older rounds count less.
+    real: [f64; 7]
+    said: [f64; 7]
+    /// Tokens per millisecond of the last rounds with guesses, and how many plain steps come before the next try.
+    rate: f64
+    rest: u64
+    wait: u64
+}
+
+/// Starts with times measured on an RTX PRO 6000 after 4K and 32K tokens.
+pub fn InkPace.new(prefix_len: u64) -> InkPace {
+    let p = InkPace { cost: [5.5, 6.8, 9.0, 11.0, 15.0, 19.5, 26.0, 31.0], draft: 2.0, real: [8.0; 7], said: [8.0; 7], rate: 0.0, rest: 0, wait: 16 }
+    let more: [f64; 8] = [0.7, 0.7, 0.7, 1.0, 1.7, 2.0, 3.0, 6.0]
+    for i in 0u64..8 { p.cost[i] += more[i] * std.num.min(4.0, prefix_len.to_f64() / 32768.0) }
+    p
+}
+
+/// The two entries of `cost` around `n` rows, and the weight of the second.
+priv fn between(n: u64) -> (u64, f64) {
+    let k: u64 = 0
+    while k < 6 && (2u64 << k) <= n { k += 1 }
+    let low = (1u64 << k).to_f64()
+    (k, std.num.min(1.0, (n.to_f64() - low) / low))
+}
+
+/// The expected milliseconds of a step with `n` rows.
+pub fn InkPace.step_ms(p: InkPace, n: u64) -> f64 {
+    let at = between(n)
+    p.cost[at.0] * (1.0 - at.1) + p.cost[at.0 + 1] * at.1
+}
+
+/// Learns from a step of `n` rows that took `ms`.
+pub fn InkPace.saw_step(mut p: InkPace, n: u64, ms: f64) {
+    let at = between(n)
+    let off = ms / p.step_ms(n) - 1.0
+    // One slow step, for example the first of its shape, must not count much.
+    let small = std.num.max(-0.5, std.num.min(0.5, off)) * 0.2
+    p.cost[at.0] = p.cost[at.0] * (1.0 + small * (1.0 - at.1))
+    p.cost[at.0 + 1] = p.cost[at.0 + 1] * (1.0 + small * at.1)
+}
+
+/// Whether a guess at `place` stayed, which the drafter had promised with probability `said`.
+pub fn InkPace.saw_guess(mut p: InkPace, place: u64, said: f64, stayed: bool) {
+    p.said[place] = p.said[place] * 0.98 + said
+    p.real[place] = p.real[place] * 0.98 + (if stayed { 1.0 } else { 0.0 })
+}
+
+/// How many guesses of each lane to check, so that a round makes the most tokens per millisecond.
+pub fn InkPace.choose(p: InkPace, guesses: [Vec<InkGuess>], most: [u64]) -> Vec<u64> {
+    let worth: Vec<(f64, u64)> = []
+    for a in 0u64..guesses.len() {
+        let all = 1.0
+        let chance = 1.0
+        for i in 0u64..std.num.min(guesses[a].len(), most[a]) {
+            // The chance that this guess and all before it stay. It must not grow along a lane, so that no place is skipped.
+            all *= guesses[a][i].sure.to_f64()
+            chance = std.num.min(chance, all * p.real[i] / p.said[i])
+            worth.push((chance, a))
+        }
+    }
+    worth.sort_by({ x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } })
+    let made = guesses.len().to_f64()
+    let best = made / (p.draft + p.step_ms(guesses.len()))
+    let take: u64 = 0
+    for i in 0u64..worth.len() {
+        made += worth[i].0
+        let rate = made / (p.draft + p.step_ms(guesses.len() + i + 1))
+        if rate > best {
+            best = rate
+            take = i + 1
+        }
+    }
+    let out: Vec<u64> = Vec.filled(guesses.len(), 0u64)
+    for i in 0u64..take { out[worth[i].1] += 1 }
+    out
+}
+
+/// The agents that decode together after a shared prefix of `prefix_len` tokens.
+pub struct InkCrew {
+    pub lanes: Vec<InkLane>
+    pub prefix_len: u64
+    pub spec: InkSpec
+    /// Rows per lane in a round, or 0 to choose by `pace`.
+    pub width: u64
+    /// Times the noise of a lane when it guesses.
+    pub noise: f32
+    pub pace: InkPace
+    pub rounds: u64
+    /// Guesses that were checked, and those that stayed.
+    pub guessed: u64
+    pub kept: u64
+    pub draft_ns: u64
+}
+
+pub fn InkCrew.new(prefix_len: u64, spec: InkSpec, width: u64) -> InkCrew {
+    InkCrew { lanes: [], prefix_len, spec, width, noise: 0.5f32, pace: InkPace.new(prefix_len), rounds: 0, guessed: 0, kept: 0, draft_ns: 0 }
+}
+
+/// The tokens that stay of `guess`, and one more of the model. `out` has one more row than there are guesses.
+pub fn ink_accept(out: [InkOut], guess: [u32], lax: bool) -> Vec<InkOut> {
+    let made: Vec<InkOut> = []
+    for i in 0u64..out.len() {
+        let o = out[i]
+        let more = i < guess.len() && (o.pick == guess[i] || (lax && o.next_z >= o.pick_z))
+        if more {
+            o.pick = guess[i]
+            o.pick_z = o.next_z
+        }
+        made.push(o)
+        if !more { break }
+    }
+    made
+}
+
+/// The value of `--ze-mode`: `ze`, `mze`, or empty for no guesses.
+pub fn ink_spec(name: str) -> InkSpec fails { GpuError } {
+    if name == "" { return .Off }
+    if name == "ze" { return .Exact }
+    if name == "mze" { return .Lax }
+    fail GpuError { message: "unknown mode $name, want ze or mze" }
+}
+
+pub const INK_SPEC_USAGE: str = "[--spec dflash2 [--drafter DIR] [--ze-mode ze|mze]]"
+
+/// What `--spec`, `--drafter`, and `--ze-mode` ask for: how to guess, and the directory of the drafter, empty without guesses. The
+/// drafter's place is next to the model unless `drafter` says otherwise.
+pub fn ink_spec_flags(model: str, spec: str, drafter: str, mode: str) -> (InkSpec, str) fails { GpuError } {
+    if spec == "" {
+        if drafter != "" || mode != "" { fail GpuError { message: "--drafter and --ze-mode need --spec dflash2" } }
+        return (.Off, "")
+    }
+    if spec != "dflash2" { fail GpuError { message: "unknown drafter $spec, want dflash2" } }
+    let base = if model.ends_with("/") { model[0..model.len() - 1].clone() } else { model.clone() }
+    (ink_spec(if mode == "" { "ze" } else { mode })?, if drafter == "" { "$base-DFlash2" } else { drafter.clone() })
+}
+
+/// Whether some lane still has room.
+pub fn InkCrew.busy(c: InkCrew) -> bool {
+    for l in c.lanes { if l.room > 0 { return true } }
+    false
+}
+
+/// One round. Returns the new tokens of each lane, at least one for every lane with room.
+pub fn InkCrew.round(mut c: InkCrew, mut gr: InkGraph) -> Vec<Vec<InkOut>> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let live: Vec<InkLane> = [l for l in c.lanes if l.room > 0]
+    let none: Vec<Vec<u32>> = []
+    if live.len() == 0 { return c.check(mut gr, none)? }
+    let plain = live.len().to_f64() / c.pace.step_ms(live.len())
+    let auto = c.width == 0
+    if c.spec is .Off || c.width == 1 || (auto && c.pace.rest > 0) {
+        if c.pace.rest > 0 { c.pace.rest -= 1 }
+        return c.check(mut gr, none)?
+    }
+    let t0 = std.perf.now_ns()
+    let guesses = gr.draft(live, c.prefix_len, c.noise)?
+    let t1 = std.perf.now_ns()
+    c.draft_ns += t1 - t0
+    let ms = (t1 - t0).to_f64() / 1e6
+    c.pace.draft += (std.num.min(ms, 2.0 * c.pace.draft) - c.pace.draft) * 0.1
+    let most: Vec<u64> = [std.num.min(l.room - 1, if auto { INK_BLOCK - 1 } else { c.width - 1 }) for l in live]
+    let take = if auto { c.pace.choose(guesses, most) } else { most }
+    let ask: Vec<Vec<u32>> = []
+    let at: u64 = 0
+    for l in c.lanes {
+        let g: Vec<u32> = []
+        if l.room > 0 {
+            for i in 0u64..take[at] { g.push(guesses[at][i].id) }
+            at += 1
+        }
+        ask.push(g)
+    }
+    let made = c.check(mut gr, ask)?
+    let tokens: u64 = 0
+    let i: u64 = 0
+    for a in 0u64..made.len() {
+        if made[a].len() == 0 { continue }
+        tokens += made[a].len()
+        let said = 1.0
+        for k in 0u64..take[i] {
+            said *= guesses[i][k].sure.to_f64()
+            c.pace.saw_guess(k, said, k + 1 < made[a].len())
+        }
+        i += 1
+    }
+    // Guessing that is slower than plain steps takes a rest, a longer one each time. It starts with some credit, so that one bad
+    // round is not enough.
+    let rate = tokens.to_f64() * 1e6 / (std.perf.now_ns() - t0).to_f64()
+    if c.pace.rate == 0.0 { c.pace.rate = 1.5 * plain }
+    c.pace.rate = c.pace.rate * 0.9 + rate * 0.1
+    if auto && c.pace.rate < plain {
+        c.pace.rest = c.pace.wait
+        c.pace.wait = std.num.min(256, 2 * c.pace.wait)
+        c.pace.rate = 0.0
+    } else if c.pace.rate > 1.2 * plain { c.pace.wait = 16 }
+    made
+}
+
+/// Checks up to 7 guesses for each lane in one step, and returns the new tokens of each. Without `guesses` it is a plain step.
+pub fn InkCrew.check(mut c: InkCrew, mut gr: InkGraph, guesses: [Vec<u32>]) -> Vec<Vec<InkOut>> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let t0 = std.perf.now_ns()
+    let empty: Vec<u32> = []
+    let rows: Vec<InkRow> = []
+    for a in 0u64..c.lanes.len() {
+        let l = c.lanes[a]
+        if l.room == 0 { continue }
+        let n = if guesses.len() > 0 { guesses[a].len() } else { 0 }
+        for i in 0u64..=n {
+            rows.push(InkRow { agent: l.agent, pos: (l.pos + i).to_u32(), prefix_len: c.prefix_len.to_u32(), token: if i == 0 { l.token } else { guesses[a][i - 1] }, depth: i.to_u32() })
+        }
+    }
+    let out: Vec<InkOut> = []
+    if rows.len() > 0 {
+        gr.step(rows, INK_DECODE)?
+        out = gr.drawn(rows)?
+        c.pace.saw_step(rows.len(), (std.perf.now_ns() - t0).to_f64() / 1e6)
+        c.rounds += 1
+    }
+    let made: Vec<Vec<InkOut>> = []
+    let at: u64 = 0
+    for a in 0u64..c.lanes.len() {
+        let got: Vec<InkOut> = []
+        if c.lanes[a].room > 0 {
+            let n = if guesses.len() > 0 { guesses[a].len() } else { 0 }
+            got = ink_accept(out[at..at + n + 1], if n > 0 { guesses[a] } else { empty }, c.spec is .Lax)
+            at += n + 1
+            got.truncate(std.num.min(got.len(), c.lanes[a].room))
+            c.guessed += n
+            c.kept += got.len() - 1
+            c.lanes[a].token = got[got.len() - 1].pick
+            c.lanes[a].pos += got.len()
+            c.lanes[a].room -= got.len()
+        }
+        made.push(got)
+    }
+    made
+}

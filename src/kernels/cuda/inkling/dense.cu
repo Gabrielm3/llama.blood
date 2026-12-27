@@ -1,7 +1,7 @@
 // BF16 matrix products: the grouped q, r, gate, sink, k, v projection, the attention output, the router, the
 // message controllers, and the vocabulary. A warp takes one panel of 16 output columns and up to 8 * GROUPS rows of X.
 // The order of additions does not depend on the number of rows, so a row gets the same bits in every step.
-#include "ink.cuh"
+#include "draft.cuh"
 
 namespace ik {
 
@@ -138,18 +138,95 @@ IK_DENSE(ik_router_t1, true, 1, 144, 18, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 IK_DENSE(ik_router_t4, true, 4, 144, 6, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 IK_DENSE(ik_router_t8, false, 8, 144, 4, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 
-// Logits 30 * tanh(z / 30) of the rows that need them. In PHASE_LAST that is the last row, stored as row 0.
+// Logits 30 * tanh(z / 30) of the rows that need them, or z for the drafter, which caps its scores later. In PHASE_LAST that is the last row, stored as row 0.
 // The matrix is large, so 4 warps take 4 panels also with few rows. grid (panels / 4, rows / (8, 32, or 64)); block 128
 #define IK_HEAD_SETUP                                                                                         \
     const uint8_t *m = w + W_HEAD;                                                                            \
     const bf16 *x = (const bf16 *)(a + A_XIN);                                                                \
     if (st->phase == PHASE_LAST) { x += (uint64_t)(n - 1) * D; n = 1; }                                       \
+    if (st->phase == PHASE_DRAFT) n = n / DB * DM;                                                            \
     float *y = (float *)(a + A_LOGITS);                                                                       \
     panels = (VOCAB + 15) / 16;
-#define IK_HEAD_PUT y[(uint64_t)r * VOCAB_ROWS + 16 * panel + i] = 30.0f * tanhf(v / 30.0f)
+#define IK_HEAD_PUT y[(uint64_t)r * VOCAB_ROWS + 16 * panel + i] = st->phase == PHASE_DRAFT ? v : 30.0f * tanhf(v / 30.0f)
 IK_DENSE(ik_head_t1, false, 1, 144, 18, IK_HEAD_SETUP, x, IK_HEAD_PUT)
 IK_DENSE(ik_head_t4, false, 4, 144, 6, IK_HEAD_SETUP, x, IK_HEAD_PUT)
 IK_DENSE(ik_head_t8, false, 8, 144, 4, IK_HEAD_SETUP, x, IK_HEAD_PUT)
+
+// The context of the drafter: 4 taps of a token to one vector, and that to the keys and values of its 5 layers.
+#define IK_FC_SETUP                                                                                           \
+    const uint8_t *m = w + geo.draft_w + DW_FC;                                                               \
+    const bf16 *x = (const bf16 *)(a + A_TAP);                                                                \
+    bf16 *y = (bf16 *)(a + DA_C);                                                                             \
+    panels = D / 16;
+IK_DENSE(ik_d_fc_t1, true, 1, 576, 18, IK_FC_SETUP, x, IK_WO_PUT)
+IK_DENSE(ik_d_fc_t4, true, 4, 576, 6, IK_FC_SETUP, x, IK_WO_PUT)
+IK_DENSE(ik_d_fc_t8, false, 8, 576, 4, IK_FC_SETUP, x, IK_WO_PUT)
+#define IK_KV_SETUP                                                                                           \
+    const uint8_t *m = w + geo.draft_w + DW_KV;                                                               \
+    const bf16 *x = (const bf16 *)(a + DA_C);                                                                 \
+    bf16 *y = (bf16 *)(a + DA_KV);                                                                            \
+    panels = DKV / 16;
+#define IK_KV_PUT y[(uint64_t)r * DKV + 16 * panel + i] = (bf16)to_bf(v)
+IK_DENSE(ik_d_kv_t1, true, 1, 144, 18, IK_KV_SETUP, x, IK_KV_PUT)
+IK_DENSE(ik_d_kv_t4, true, 4, 144, 6, IK_KV_SETUP, x, IK_KV_PUT)
+IK_DENSE(ik_d_kv_t8, false, 8, 144, 4, IK_KV_SETUP, x, IK_KV_PUT)
+
+// The products of a query block in layer chunk & 0xFFFF: the convolution weights (chunk >> 16 is 0 for attention and 1 for the
+// MLP), queries, keys and values, the attention output, gate and up, down, and the factors of the pair scores.
+#define IK_D_LAYER w + geo.draft_w + DW_LAYERS + (c.chunk & 0xFFFFu) * DL_ALL
+#define IK_COEF_SETUP                                                                                         \
+    const uint8_t *m = IK_D_LAYER + DL_COEF + (c.chunk >> 16) * COEF_BYTES;                                   \
+    const bf16 *x = (const bf16 *)(a + DA_N);                                                                 \
+    float *y = (float *)(a + DA_COEF);                                                                        \
+    panels = DCOEF / 16;
+#define IK_COEF_PUT y[r * DCOEF + 16 * panel + i] = v
+IK_DENSE(ik_d_coef_t1, true, 1, 144, 18, IK_COEF_SETUP, x, IK_COEF_PUT)
+IK_DENSE(ik_d_coef_t4, true, 4, 144, 6, IK_COEF_SETUP, x, IK_COEF_PUT)
+IK_DENSE(ik_d_coef_t8, false, 8, 144, 4, IK_COEF_SETUP, x, IK_COEF_PUT)
+// The keys and values are products with the same weights as in the context.
+#define IK_QKV_SETUP                                                                                          \
+    const uint32_t queries = DQ * HD / 16;                                                                    \
+    const uint8_t *m = panel < queries ? IK_D_LAYER + DL_Q : w + geo.draft_w + DW_KV + ((c.chunk & 0xFFFFu) * 128ull - queries) * 144 * 512; \
+    const bf16 *x = (const bf16 *)(a + DA_X);                                                                 \
+    bf16 *y = (bf16 *)(a + DA_QKV);                                                                           \
+    panels = DQKV / 16;
+#define IK_QKV_PUT y[r * DQKV + 16 * panel + i] = (bf16)to_bf(v)
+IK_DENSE(ik_d_qkv_t1, true, 1, 144, 18, IK_QKV_SETUP, x, IK_QKV_PUT)
+IK_DENSE(ik_d_qkv_t4, true, 4, 144, 6, IK_QKV_SETUP, x, IK_QKV_PUT)
+IK_DENSE(ik_d_qkv_t8, false, 8, 144, 4, IK_QKV_SETUP, x, IK_QKV_PUT)
+#define IK_O_SETUP                                                                                            \
+    const uint8_t *m = IK_D_LAYER + DL_O;                                                                     \
+    const bf16 *x = (const bf16 *)(a + DA_ATT);                                                               \
+    bf16 *y = (bf16 *)(a + DA_OUT);                                                                           \
+    panels = D / 16;
+IK_DENSE(ik_d_o_t1, true, 1, 256, 16, IK_O_SETUP, x, IK_WO_PUT)
+IK_DENSE(ik_d_o_t4, true, 4, 256, 4, IK_O_SETUP, x, IK_WO_PUT)
+IK_DENSE(ik_d_o_t8, false, 8, 256, 4, IK_O_SETUP, x, IK_WO_PUT)
+#define IK_UP_SETUP                                                                                           \
+    const uint8_t *m = IK_D_LAYER + DL_UP;                                                                    \
+    const bf16 *x = (const bf16 *)(a + DA_X);                                                                 \
+    bf16 *y = (bf16 *)(a + DA_UP);                                                                            \
+    panels = 2 * DFF / 16;
+#define IK_UP_PUT y[(uint64_t)r * 2 * DFF + 16 * panel + i] = (bf16)to_bf(v)
+IK_DENSE(ik_d_up_t1, true, 1, 144, 18, IK_UP_SETUP, x, IK_UP_PUT)
+IK_DENSE(ik_d_up_t4, true, 4, 144, 6, IK_UP_SETUP, x, IK_UP_PUT)
+IK_DENSE(ik_d_up_t8, false, 8, 144, 4, IK_UP_SETUP, x, IK_UP_PUT)
+#define IK_DOWN_SETUP                                                                                         \
+    const uint8_t *m = IK_D_LAYER + DL_DOWN;                                                                  \
+    const bf16 *x = (const bf16 *)(a + DA_ACT);                                                               \
+    bf16 *y = (bf16 *)(a + DA_OUT);                                                                           \
+    panels = D / 16;
+IK_DENSE(ik_d_down_t1, true, 1, 432, 18, IK_DOWN_SETUP, x, IK_WO_PUT)
+IK_DENSE(ik_d_down_t4, true, 4, 432, 6, IK_DOWN_SETUP, x, IK_WO_PUT)
+IK_DENSE(ik_d_down_t8, false, 8, 432, 4, IK_DOWN_SETUP, x, IK_WO_PUT)
+#define IK_HID_SETUP                                                                                          \
+    const uint8_t *m = w + geo.draft_w + DW_HID;                                                              \
+    const bf16 *x = (const bf16 *)(a + A_XIN);                                                                \
+    float *y = (float *)(a + DA_HID);                                                                         \
+    n = n / DB * DM;                                                                                          \
+    panels = DRANK / 16;
+#define IK_HID_PUT y[r * DRANK + 16 * panel + i] = v
+IK_DENSE(ik_d_hid_t4, true, 4, 144, 6, IK_HID_SETUP, x, IK_HID_PUT)
 
 namespace ik {
 
@@ -240,23 +317,36 @@ extern "C" __global__ void ik_fetch(IK_ARGS) {
     if (sum == 0x9E3779B9u) *(uint32_t *)(s + S_OUT + RL * sizeof(InkOut)) = sum;
 }
 
-// The best and second best token of each row, the lower ID on a tie. Every block finds those of 4,096 tokens, and the last
-// one of a row to finish picks from all blocks and writes an InkOut record to the step output.
+// The best and second best token of each row and the token that its agent draws, the lower ID on a tie. Every block finds those
+// of 4,096 tokens, and the last one of a row to finish picks from all blocks and writes an InkOut record to the step output.
 // grid (49, rows); block 256
 extern "C" __global__ __launch_bounds__(256) void ik_argmax(IK_ARGS) {
     using namespace ik;
     const Timed timed(s, c);
     __shared__ InkOut sh[8];
     const InkStep *st = (const InkStep *)s;
-    const uint32_t row = blockIdx.y, n = st->phase == PHASE_LAST ? 1 : st->n_rows, tid = threadIdx.x, piece = blockIdx.x, blocks = gridDim.x;
+    const bool one = st->phase == PHASE_LAST;
+    const uint32_t row = blockIdx.y, n = one ? 1 : st->n_rows, tid = threadIdx.x, piece = blockIdx.x, blocks = gridDim.x;
     if (row >= n) return;
-    InkOut b = {0xFFFFFFFFu, 0xFFFFFFFFu, -FLT_MAX, -FLT_MAX};
+    const InkRow *rows = rows_of(s), r = rows[one ? st->n_rows - 1 : row];
+    const InkAgent ag = r.agent == PREFIX ? InkAgent{} : ((const InkAgent *)(s + S_AGENTS))[r.agent];
+    InkOut b = {0xFFFFFFFFu, 0xFFFFFFFFu, -FLT_MAX, -FLT_MAX, 0xFFFFFFFFu, -FLT_MAX, 0, 0};
     auto take = [&](float x, uint32_t i) {
         const bool first = x > b.top || (x == b.top && i < b.id), second = x > b.top2 || (x == b.top2 && i < b.id2);
         b.id2 = first ? b.id : second ? i : b.id2; b.top2 = first ? b.top : second ? x : b.top2;
         b.id = first ? i : b.id; b.top = first ? x : b.top;
     };
-    const float4 *z = (const float4 *)((const float *)(a + A_LOGITS) + (uint64_t)row * VOCAB_ROWS) + 1024 * piece + tid;
+    auto draw = [&](float x, uint32_t i) {
+        const bool better = x > b.pick_z || (x == b.pick_z && i < b.pick);
+        b.pick = better ? i : b.pick; b.pick_z = better ? x : b.pick_z;
+    };
+    auto token = [&](float x, uint32_t i) {
+        if (i >= VOCAB) return;
+        take(x, i);
+        if (ag.inv_t > 0) draw(add(mul(x, ag.inv_t), gumbel(ag.key, r.pos, i)), i);
+    };
+    const float *logits = (const float *)(a + A_LOGITS) + (uint64_t)row * VOCAB_ROWS;
+    const float4 *z = (const float4 *)logits + 1024 * piece + tid;
     float4 x[4];
 #pragma unroll
     for (uint32_t u = 0; u < 4; u++) x[u] = z[256 * u]; // the rows have room for 201,024 tokens, 49 pieces are 200,704
@@ -264,23 +354,21 @@ extern "C" __global__ __launch_bounds__(256) void ik_argmax(IK_ARGS) {
 #pragma unroll
     for (uint32_t u = 0; u < 4; u++) {
         const uint32_t i = 4096 * piece + 4 * (256 * u + tid);
-        if (i < VOCAB) take(x[u].x, i);
-        if (i + 1 < VOCAB) take(x[u].y, i + 1);
-        if (i + 2 < VOCAB) take(x[u].z, i + 2);
-        if (i + 3 < VOCAB) take(x[u].w, i + 3);
+        token(x[u].x, i); token(x[u].y, i + 1); token(x[u].z, i + 2); token(x[u].w, i + 3);
     }
 #pragma unroll
     for (uint32_t d = 16; d; d /= 2) {
-        const InkOut o = {__shfl_xor_sync(~0u, b.id, d), __shfl_xor_sync(~0u, b.id2, d), __shfl_xor_sync(~0u, b.top, d), __shfl_xor_sync(~0u, b.top2, d)};
-        take(o.top, o.id); take(o.top2, o.id2);
+        const InkOut o = {__shfl_xor_sync(~0u, b.id, d), __shfl_xor_sync(~0u, b.id2, d), __shfl_xor_sync(~0u, b.top, d), __shfl_xor_sync(~0u, b.top2, d),
+                          __shfl_xor_sync(~0u, b.pick, d), __shfl_xor_sync(~0u, b.pick_z, d)};
+        take(o.top, o.id); take(o.top2, o.id2); draw(o.pick_z, o.pick);
     }
     if (tid % 32 == 0) sh[tid / 32] = b;
     __syncthreads();
     if (tid) return;
     InkOut *best = (InkOut *)(a + A_BEST) + row * PIECES;
-    uint32_t *done = (uint32_t *)(a + A_BEST + up256(RL * PIECES * 16)) + row;
+    uint32_t *done = (uint32_t *)(a + A_DONE) + row;
 #pragma unroll
-    for (uint32_t k = 1; k < 8; k++) { take(sh[k].top, sh[k].id); take(sh[k].top2, sh[k].id2); }
+    for (uint32_t k = 1; k < 8; k++) { take(sh[k].top, sh[k].id); take(sh[k].top2, sh[k].id2); draw(sh[k].pick_z, sh[k].pick); }
     best[piece] = b;
     __threadfence();
     if (atomicAdd(done, 1) + 1 != blocks) return;
@@ -289,7 +377,10 @@ extern "C" __global__ __launch_bounds__(256) void ik_argmax(IK_ARGS) {
     for (uint32_t k = 0; k < blocks; k++) {
         if (k == piece) continue;
         const InkOut o = best[k];
-        take(o.top, o.id); take(o.top2, o.id2);
+        take(o.top, o.id); take(o.top2, o.id2); draw(o.pick_z, o.pick);
     }
+    if (ag.inv_t <= 0) b.pick = b.id;
+    b.pick_z = logits[b.pick];
+    b.next_z = row + 1 < n && rows[row + 1].depth ? logits[rows[row + 1].token] : -FLT_MAX;
     ((InkOut *)(s + S_OUT))[row] = b;
 }

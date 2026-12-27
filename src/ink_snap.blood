@@ -4,10 +4,11 @@
 ///     keys and values of the 8 FULL visits    every position
 ///     keys and values of the 40 SWA visits    the last 1,024 positions
 ///     inputs of the 4 convolutions            the last 3 positions of all 48 visits
+///     keys and values of the drafter          the last 2,048 positions, when the model runs with one
 ///
 /// Nothing else outlives a step: the stack of blocks and the messages between passes are made anew for every token.
 ///
-///     id   = blake3("INK snapshot", INK_SNAP_VERSION, digest of all packed weights)
+///     id   = blake3("INK snapshot", INK_SNAP_VERSION, digest of all packed weights, also those of the drafter)
 ///     key  = blake3(id, the n tokens)
 ///     file = DIR/<64 hex digits of the key>.ink
 ///
@@ -34,7 +35,9 @@ priv const FILE_MODE: u32 = 384
 priv enum SnapOp { Save, Load, Digest }
 
 /// Bytes of the data for `n` tokens.
-pub fn ink_snap_bytes(n: u64) -> u64 { 256 * 16 * (8 * n + 40 * std.num.min(n, 1024)) + 13312 * INK_VISITS * std.num.min(n, 3) }
+pub fn ink_snap_bytes(n: u64, drafter: bool) -> u64 {
+    256 * 16 * (8 * n + 40 * std.num.min(n, 1024)) + 13312 * INK_VISITS * std.num.min(n, 3) + (if drafter { INK_DRAFT_RING / 2048 * std.num.min(n, 2048) } else { 0 })
+}
 
 /// Copies the state of the first `n` prefix tokens between the caches and `stage`, or only reads `bytes` of `stage`. Returns the
 /// digests of the data.
@@ -72,22 +75,22 @@ priv fn hex_of(key: [u8; 32]) -> str {
 }
 
 /// The header of a snapshot.
-pub fn ink_snap_head(key: [u8; 32], n: u64, digest: [u64; 2]) -> Vec<u8> {
+pub fn ink_snap_head(key: [u8; 32], n: u64, len: u64, digest: [u64; 2]) -> Vec<u8> {
     let b: Vec<u8> = std.bytes.of_str("INKSNAP1")
     b.push_u32_le(INK_SNAP_VERSION)
     b.push_u32_le(n.to_u32())
-    for x in [ink_snap_bytes(n), digest[0], digest[1]] { b.push_u64_le(x) }
+    for x in [len, digest[0], digest[1]] { b.push_u64_le(x) }
     for x in key { b.push(x) }
     let sum = std.hash.blake3(b)
     for x in sum { b.push(x) }
     b
 }
 
-/// The length and digests that `head` promises, or why it is not the header of `key` and `n`.
-pub fn ink_snap_check(head: [u8], key: [u8; 32], n: u64) -> [u64; 2] fails { GpuError } {
+/// The digests that `head` promises, or why it is not the header of `key` for `n` tokens and `len` bytes.
+pub fn ink_snap_check(head: [u8], key: [u8; 32], n: u64, len: u64) -> [u64; 2] fails { GpuError } {
     if head.len() != HEAD_BYTES { fail GpuError { message: "short header" } }
     let digest = [word64(head, 24), word64(head, 32)]
-    if head != ink_snap_head(key, n, digest) { fail GpuError { message: "wrong header" } }
+    if head != ink_snap_head(key, n, len, digest) { fail GpuError { message: "wrong header" } }
     digest
 }
 
@@ -108,7 +111,7 @@ pub fn InkSnaps.open(m: InkModel, dir: str, limit: u64, reserve: u64) -> InkSnap
     if dir == "" { return InkSnaps { dir: "", limit: 0, reserve: 0, id: [0u8; 32], files: [] } }
     let step = m.g.buffer(256)?
     defer { step.release() }
-    let d = snap_copy(m.g, m.weights, [0u32; 22], step, m.weights, 0, m.w.layer(INK_LAYERS), .Digest)?
+    let d = snap_copy(m.g, m.weights, [0u32; 26], step, m.weights, 0, m.weight_bytes(), .Digest)?
     let b: Vec<u8> = std.bytes.of_str("INK snapshot")
     b.push_u32_le(INK_SNAP_VERSION)
     for x in d { b.push_u64_le(x) }
@@ -174,9 +177,9 @@ pub fn InkSnaps.load(mut st: InkSnaps, gr: InkGraph, ids: [u32]) -> u64 needs { 
 priv fn InkSnaps.read(st: InkSnaps, gr: InkGraph, i: u64, ids: [u32]) needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let path = st.files[i].path.clone()
     let n = ids.len()
-    let len = ink_snap_bytes(n)
+    let len = ink_snap_bytes(n, gr.drafter)
     if n > gr.prefix_cap { fail GpuError { message: "$n tokens do not fit in the prefix cache" } }
-    let want = ink_snap_check(read_part(path, 0, HEAD_BYTES)?, ink_snap_key(st.id, ids), n)?
+    let want = ink_snap_check(read_part(path, 0, HEAD_BYTES)?, ink_snap_key(st.id, ids), n, len)?
     if file_size(path)? != DATA_AT + len { fail GpuError { message: "wrong length" } }
     let stage = gr.g.buffer(len)?
     defer { stage.release() }
@@ -189,7 +192,7 @@ priv fn InkSnaps.read(st: InkSnaps, gr: InkGraph, i: u64, ids: [u32]) needs { Gp
 /// full. The oldest files make room. Returns whether it wrote a file.
 pub fn InkSnaps.save(mut st: InkSnaps, gr: InkGraph, ids: [u32]) -> bool needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let n = ids.len()
-    let len = ink_snap_bytes(n)
+    let len = ink_snap_bytes(n, gr.drafter)
     let need = DATA_AT + len
     if n < INK_SNAP_LEAST || need > st.limit { return false }
     if st.find(ids) is .Some(i) { if st.files[i].n == n { return false } }
@@ -208,7 +211,7 @@ pub fn InkSnaps.save(mut st: InkSnaps, gr: InkGraph, ids: [u32]) -> bool needs {
     let key = ink_snap_key(st.id, ids)
     let name = hex_of(key)
     let path = "${st.dir}/$name.ink"
-    let head = ink_snap_head(key, n, digest)
+    let head = ink_snap_head(key, n, len, digest)
     while head.len() < DATA_AT { head.push(0u8) }
     try { write_snap(path, head, stage, len)? } catch {
         std.sys.IoError { kind, .. } => fail GpuError { message: "cannot write $path: $kind" },

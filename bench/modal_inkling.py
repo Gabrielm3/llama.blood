@@ -35,7 +35,9 @@ GGUF_URL = "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Main
 GPU = "RTX-PRO-6000"
 USD_PER_S = 0.00103
 MODEL = "/vol/models/Inkling-2-Mini"
-LIMIT = {"times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
+DRAFTER = "/vol/models/Inkling-2-Mini-DFlash2"
+WITH_DRAFTER = ("rollback", "taps", "draft", "spec", "spec_drawn")
+LIMIT = {"rollback": 90, "spec": 150, "spec_drawn": 120, "times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
 # llama.cpp on the same card: one stream and 4, 8, and 16 streams that share a prefix.
 LLAMA_BENCH = (f"cp /results/gguf/{GGUF} /tmp/m.gguf && nvidia-smi --query-gpu=memory.used --format=csv,noheader"
                " && /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 4096 -ntg 128 -npl 1,1,4,8,16 -pps -kvu --output-format jsonl | tee /results/ours/llama_4k.jsonl"
@@ -144,7 +146,7 @@ def l2():
 @app.function(image=dev, timeout=600, cpu=8, volumes=VOLUMES)
 def kernels(sass: str = "", times: bool = False):
     """Compiles the Inkling kernels and prints the registers, shared memory, and spills of each, or the machine code of one."""
-    run("cd /src/src/kernels/cuda && mkdir -p /results/bin && for f in attn dense moe state load; do (nvcc -O3 -std=c++17 -Werror all-warnings -I. -gencode arch=compute_120a,code=sm_120a"
+    run("cd /src/src/kernels/cuda && mkdir -p /results/bin && for f in attn dense moe state load draft; do (nvcc -O3 -std=c++17 -Werror all-warnings -I. -gencode arch=compute_120a,code=sm_120a"
         f" {'-DIK_TIMES' if times else ''}"
         " -cubin -Xptxas -v -o /tmp/$f.cubin inkling/$f.cu > /tmp/$f.log 2>&1; echo $? > /tmp/$f.exit) & done; wait; cat /tmp/*.log | grep -E 'error|warning|Compiling|Used|spill'; cat /tmp/*.exit | sort -u | grep -qx 0 && [ $(sort -u /tmp/*.exit | wc -l) = 1 ]")
     # Each quarter of an SM has 512 registers per lane of a warp, and a warp gets them in groups of 8.
@@ -153,6 +155,11 @@ def kernels(sass: str = "", times: bool = False):
     for name, regs in re.findall(r"entry function '(ik_\w+)'.*?Used (\d+) registers", log, re.S):
         if int(blocks[name]) > 4 * 32 * (512 // ((int(regs) + 7) // 8 * 8)):
             raise RuntimeError(f"{name}: {regs} registers for {blocks[name]} threads do not fit in an SM")
+    # ptxas 12.9 can drop the upper half of a constant above 4 GiB that it adds to an address (github.com/NVIDIA/nccl/issues/2445).
+    code = subprocess.run("for f in /tmp/*.cubin; do cuobjdump -sass $f; done", shell=True, capture_output=True, text=True).stdout
+    bad = [f.split()[0] for f in code.split("Function : ")[1:] if re.search(r"IADD3 R\d+, PT, PT, R\d+(\.reuse)?, -0x80000000, RZ", f)]
+    if bad or "Function : ik_d_keep" not in code:
+        raise RuntimeError(f"addresses without their upper half: {bad}")
     if sass:
         run(f"for f in /tmp/*.cubin; do cuobjdump -sass -fun {sass} $f 2>/dev/null; done | grep -E '^ +/\\*[0-9a-f]+\\*/' | sed -E 's/^ +//; s,/\\* 0x.*,,'")
 
@@ -238,12 +245,19 @@ def ours_gpu(stages: list[str]) -> float:
     try:
         run("cp /results/bin/blood_cpp /results/bin/blood_cpp_times /tmp/ && chmod +x /tmp/blood_cpp* && mkdir -p /results/ours && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
         for s in stages:
-            check = " --check" if s == "parity" else ""
+            check = (" --check" if s == "parity" else "") + (f" --drafter {DRAFTER}" if s in WITH_DRAFTER else "")
             if s == "text":
                 run(f"timeout 60 /tmp/blood_cpp info {MODEL} --inkling && timeout 60 /tmp/blood_cpp generate {MODEL} --inkling --chat --effort low --prompt 'What is the capital of France? Answer in one sentence.' -n 120", 0, "Paris")
                 run("printf 'Paris is the capital of France. Tokyo is the capital of Japan. Lima is the capital of Peru.\\nThe capital of' > /tmp/p.txt"
                     " && echo '[\" Japan is\", \" Peru is\", \" France is\"]' > /tmp/s.json"
                     f" && timeout 60 /tmp/blood_cpp agents {MODEL} --inkling --prefix /tmp/p.txt --suffixes /tmp/s.json -n 8", 0, "Tokyo")
+                # Speculation must not change the tokens, whether greedy or drawn. The second run of each pair reads the prefix from a file.
+                head = f"timeout 60 /tmp/blood_cpp agents {MODEL} --inkling --prefix /tmp/p.txt --suffixes /tmp/s.json -n 64 --json --kv-cache-dir /tmp/kv"
+                tokens = "python3 -c 'import json,sys; x = json.load(sys.stdin); print({k: v for k, v in x.items() if k != \"tokens\"}, file=sys.stderr); print(x[\"tokens\"])'"
+                for how in ("", " --temp 0.8 --top-k 40 --top-p 0.95 --seed 7"):
+                    for i, spec in enumerate(("", " --spec dflash2", " --spec dflash2")):
+                        run(f"set -o pipefail; {head}{how}{spec} | {tokens} > /tmp/t{i}")
+                    run("wc -c /tmp/t0 && cmp /tmp/t0 /tmp/t1 && cmp /tmp/t0 /tmp/t2")
             elif s == "vram":
                 # What the driver reports at the most, with 16 streams after 32K tokens.
                 peak = "(while sleep 0.2; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits; done > /tmp/mib) & w=$!; {}; r=$?; kill $w; echo peak $(sort -n /tmp/mib | tail -1) MiB; exit $r"
@@ -252,7 +266,7 @@ def ours_gpu(stages: list[str]) -> float:
                 run(peak.format("timeout 90 /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 32768 -ntg 32 -npl 16 -pps -kvu --output-format jsonl"), 0, "MiB")
             elif s == "snap":
                 # Three processes: one saves a prefix, one loads it, and one finds that the files were damaged.
-                jobs = "set -o pipefail; timeout 60 /tmp/blood_cpp jobs {} /results/jobs/{}.json /tmp --inkling 2>&1 | tee /results/ours/{}.jsonl"
+                jobs = "set -o pipefail; timeout 60 /tmp/blood_cpp jobs {} /results/jobs/{}.json /tmp --inkling --drafter " + DRAFTER + " 2>&1 | tee /results/ours/{}.jsonl"
                 run("rm -rf /tmp/snaps; " + jobs.format(MODEL, "snap", "snap"), 0, '"saved":true')
                 run("ls -la /tmp/snaps; for f in /tmp/snaps/*.ink; do dd if=$f of=/dev/null bs=64M iflag=direct 2>&1 | tail -1; done; df -h /tmp | tail -1")
                 run(jobs.format(MODEL, "snap_warm", "snap_warm"), 0, '"restored":32768')

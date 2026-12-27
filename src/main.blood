@@ -108,7 +108,7 @@ priv fn json_ids(ids: [u32]) -> str {
 }
 
 /// The sampling flags of `generate` and `agents`.
-priv const SAMPLE_USAGE: str = "[--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S]"
+pub const SAMPLE_USAGE: str = "[--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S]"
 
 /// llama.cpp's default chain (common.h): temperature 0.8, top-k 40, top-p 0.95, min-p 0.05, no penalty.
 priv fn llama_defaults() -> SampleParams {
@@ -117,13 +117,13 @@ priv fn llama_defaults() -> SampleParams {
 
 /// Sampling flags seen so far. `any` says one was given; `have_seed` that `--seed` was.
 @derive(Copy)
-priv struct SampleFlags {
+pub struct SampleFlags {
     p: SampleParams
     any: bool
     have_seed: bool
 }
 
-priv fn SampleFlags.new() -> SampleFlags { SampleFlags { p: llama_defaults(), any: false, have_seed: false } }
+pub fn SampleFlags.new(p: SampleParams) -> SampleFlags { SampleFlags { p, any: false, have_seed: false } }
 
 priv fn flag_f32(flag: str, v: str) -> f32 fails { GpuError } {
     let x = std.num.parse_f32(v) catch { _ => fail GpuError { message: "$flag wants a number, got $v" } }
@@ -136,7 +136,7 @@ priv fn flag_u32(flag: str, v: str) -> u32 fails { GpuError } {
 }
 
 /// Applies `flag v` when `flag` is a sampling flag, and returns whether it was one.
-priv fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { GpuError } {
+pub fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { GpuError } {
     if flag == "--temp" {
         f.p.temperature = flag_f32(flag, v)?
     } else if flag == "--top-k" {
@@ -160,9 +160,9 @@ priv fn SampleFlags.take(mut f: SampleFlags, flag: str, v: str) -> bool fails { 
 }
 
 /// The parameters to run with: greedy when neither `chat` nor a sampling flag asks for sampling,
-/// else llama.cpp's defaults with the flags on top. With no `--seed`, the seed is the clock,
+/// else the defaults of `new` with the flags on top. With no `--seed`, the seed is the clock,
 /// printed to stderr so a run can be repeated.
-priv fn SampleFlags.params(mut f: SampleFlags, chat: bool) -> SampleParams needs { std.sys.Stdio } fails { GpuError } {
+pub fn SampleFlags.params(mut f: SampleFlags, chat: bool) -> SampleParams needs { std.sys.Stdio } fails { GpuError } {
     let p = f.p
     if p.temperature < 0.0f32 { fail GpuError { message: "--temp must be 0 or more, got ${p.temperature}" } }
     if p.top_p < 0.0f32 || p.top_p > 1.0f32 { fail GpuError { message: "--top-p must be from 0 to 1, got ${p.top_p}" } }
@@ -271,7 +271,7 @@ priv fn generate_cmd(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fa
         model: args[1].clone(), file: "", prompt: "", have_prompt: false, n: 0, ignore_eos: false, json: false,
         chat: false, system: "", have_system: false, template: "", no_think: false, sp: SampleParams.greedy(),
     }
-    let sf = SampleFlags.new()
+    let sf = SampleFlags.new(llama_defaults())
     let have_n = false
     let have_template = false
     let i: u64 = 2
@@ -366,7 +366,7 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
     let ignore_eos = false
     let json = false
     let demo = false
-    let sf = SampleFlags.new()
+    let sf = SampleFlags.new(llama_defaults())
     let i: u64 = 2
     while i < args.len() {
         let a = args[i].clone()
@@ -391,7 +391,7 @@ priv fn agents_cmd(args: [str]) -> u8 needs { GpuSys, std.sys.Fs, std.sys.Stdio,
 /// The release version of both binaries.
 pub const VERSION: str = "1.0.0"
 
-priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  info MODEL_DIR --inkling   the same for Inkling 2 Mini, and also:\n  tokenize MODEL_DIR FILE --inkling\n  generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort LEVEL]] [--kv-cache-dir DIR] [--json]\n  agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [--kv-cache-dir DIR] [--json]\n  jobs MODEL_DIR JOBS.json OUT_DIR --inkling   run checks and benchmarks on token IDs\n  -h, --help                 print this text\n  -V, --version              print the version\nSAMPLING:"
+priv const USAGE: str = "usage: blood_cpp COMMAND\n  selfcheck                  open the GPU and check the kernels\n  info MODEL                 print the model config and tensors\n  tokenize MODEL FILE        print the token IDs of a text file\n  generate MODEL (--file PROMPT | --prompt TEXT) -n N [--chat] [--system TEXT] [--chat-template NAME] [--no-think] [SAMPLING] [--ignore-eos] [--json]\n  agents MODEL --prefix FILE --suffixes FILE -n N [SAMPLING] [--ignore-eos] [--json] [--demo]\n  info MODEL_DIR --inkling   the same for Inkling 2 Mini, and also:\n  tokenize MODEL_DIR FILE --inkling\n  generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort LEVEL]] [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [SPEC] [SAMPLING] [--kv-cache-dir DIR] [--json]\n  jobs MODEL_DIR JOBS.json OUT_DIR --inkling   run checks and benchmarks on token IDs\n  -h, --help                 print this text\n  -V, --version              print the version\nSPEC (speculative decoding, for Inkling 2 Mini): $INK_SPEC_USAGE\nSAMPLING:"
 
 pub fn main() -> u8 needs { std.sys.Stdio, std.sys.Env, std.sys.Fs, std.sys.Tty, std.sys.Signals } {
     let args = std.os.args()

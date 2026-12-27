@@ -11,7 +11,7 @@
 //
 // Decoding runs one block per leaf and 16 queries, and ik_merge folds the leaves of a row. When a step has many tokens of
 // one stream, ik_attn_run folds all leaves of 64 queries in one block, and stores no partials.
-#include "ink.cuh"
+#include "draft.cuh"
 
 namespace ik {
 
@@ -593,4 +593,113 @@ extern "C" __global__ void ik_merge(IK_ARGS) {
     const Finish out(all, sink);
     *(uint2 *)((bf16 *)(a + A_ATT) + ((uint64_t)row * HQ + qh) * HD + 4 * lane) =
         make_uint2(pack_bf(out(y[0], bf(gate.x)), out(y[1], bf_hi(gate.x))), pack_bf(out(y[2], bf(gate.y)), out(y[3], bf_hi(gate.y))));
+}
+
+// The attention of the drafter in layer chunk & 0xFFFF. The 32 queries of a key head in a query block read the 2,048 positions
+// that end with the block, in the order of the ring, and the order does not matter. Each warp takes 4 atoms for 16 queries.
+// grid (8 heads * 2, query blocks); block 256
+extern "C" __global__ __launch_bounds__(256) void ik_d_attn(IK_ARGS) {
+    using namespace ik;
+    const Timed timed(s, c);
+    __shared__ float su[4][64][32];
+    __shared__ Partial sp[4][2][32];
+    const uint32_t layer = c.chunk & 0xFFFFu, h = blockIdx.x / 2, j0 = blockIdx.x % 2 * 16, block = blockIdx.y;
+    if (block >= ((const InkStep *)s)->n_rows / DB) return;
+    const InkRow r = rows_of(s)[block * DB];
+    const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, last = r.pos + DB - 1;
+    // Query j is query head 4h + j % 4 of row j / 4. Thread 4g + t has dimensions 32t to 32t + 31 of queries g and g + 8.
+    uint32_t q[2][16];
+#pragma unroll
+    for (uint32_t e = 0; e < 2; e++) {
+        const uint32_t j = j0 + g + 8 * e;
+        const uint4 *src = (const uint4 *)((const bf16 *)(a + DA_QKV) + (uint64_t)(block * DB + j / 4) * DQKV + (4 * h + j % 4) * HD + 32 * t);
+#pragma unroll
+        for (uint32_t k = 0; k < 4; k++) { const uint4 x = src[k]; q[e][4 * k] = x.x; q[e][4 * k + 1] = x.y; q[e][4 * k + 2] = x.z; q[e][4 * k + 3] = x.w; }
+    }
+    // Slot i of the rings has the last position up to `last` that is i modulo 2,048, unless that is below 0.
+    const auto back = [&](uint32_t slot) { return (last - slot) % DWIN; };
+    const auto at = [&](uint32_t kv, uint32_t slot) { return draft_at(geo, a, last - back(slot) < r.prefix_len ? (uint32_t)PREFIX : r.agent, 0, layer, kv, h, slot); };
+    Partial p[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}};
+    float u[16][4] = {};
+    for (uint32_t key0 = warp * 4 * ATOM; key0 < (warp + 1) * 4 * ATOM; key0 += ATOM) {
+        float x[8][4] = {}, v[16][4] = {};
+        uint4 k[8][4], y[4][2][4];
+        uint32_t pack[2][8];
+        Partial px[2];
+#pragma unroll
+        for (uint32_t j = 0; j < 8; j++) {
+            const uint4 *src = (const uint4 *)(at(0, key0 + 8 * j + g) + 32 * t);
+#pragma unroll
+            for (uint32_t e = 0; e < 4; e++) k[j][e] = src[e];
+        }
+        loads_first();
+#pragma unroll
+        for (uint32_t j = 0; j < 8; j++) add_scores(x[j], k[j], [&](uint32_t i, uint32_t n) { return q[i][n]; });
+#pragma unroll
+        for (uint32_t j = 0; j < 4; j++)
+#pragma unroll
+            for (uint32_t i = 0; i < 4; i++) {
+                const uint4 *src = (const uint4 *)(at(1, key0 + 16 * j + 8 * (i / 2) + 2 * t + i % 2) + 16 * g);
+                y[j][0][i] = src[0]; y[j][1][i] = src[1];
+            }
+        loads_first();
+#pragma unroll
+        for (uint32_t e = 0; e < 2; e++) {
+            float top = -FLT_MAX, mass = 0;
+#pragma unroll
+            for (uint32_t j = 0; j < 8; j++)
+#pragma unroll
+                for (uint32_t i = 2 * e; i < 2 * e + 2; i++) {
+                    x[j][i] = back(key0 + 8 * j + 2 * t + i % 2) <= last ? x[j][i] * SCORE_SCALE : -FLT_MAX;
+                    top = fmaxf(top, x[j][i]);
+                }
+            top = fmaxf(top, __shfl_xor_sync(~0u, top, 1));
+            top = fmaxf(top, __shfl_xor_sync(~0u, top, 2));
+#pragma unroll
+            for (uint32_t j = 0; j < 8; j++) {
+                const float y0 = x[j][2 * e] == -FLT_MAX ? 0.0f : expf(x[j][2 * e] - top), y1 = x[j][2 * e + 1] == -FLT_MAX ? 0.0f : expf(x[j][2 * e + 1] - top);
+                mass += y0 + y1;
+                pack[e][j] = pack_bf(y0, y1);
+            }
+            mass += __shfl_xor_sync(~0u, mass, 1);
+            mass += __shfl_xor_sync(~0u, mass, 2);
+            px[e] = Partial{top, mass};
+        }
+#pragma unroll
+        for (uint32_t j = 0; j < 4; j++) { add_values(v, y[j][0], j, pack); add_values(v + 8, y[j][1], j, pack); }
+        fold_in(p, u, px, v);
+    }
+    // 8 parts become 4, and those 1.
+    for (uint32_t half = 4; half; half /= 4) {
+        const uint32_t to = half == 4 ? 4 : 1; // warps that go on
+        if (warp >= to && warp < 2 * half + (half == 1 ? 2 : 0)) {
+            const uint32_t i = warp - to;
+            sp[i][0][lane] = p[0]; sp[i][1][lane] = p[1];
+#pragma unroll
+            for (uint32_t d = 0; d < 64; d++) su[i][d][lane] = u[d / 4][d % 4];
+        }
+        __syncthreads();
+        if (warp < to)
+            for (uint32_t i = half == 4 ? warp : 0; i < (half == 4 ? warp + 1 : 3); i++) {
+                const Partial px[2] = {sp[i][0][lane], sp[i][1][lane]};
+                float x[16][4];
+#pragma unroll
+                for (uint32_t d = 0; d < 64; d++) x[d / 4][d % 4] = su[i][d][lane];
+                fold_in(p, u, px, x);
+            }
+        __syncthreads();
+    }
+    if (warp) return;
+#pragma unroll
+    for (uint32_t e = 0; e < 2; e++) {
+        const uint32_t j = j0 + g + 8 * e;
+        const float inv = 1.0f / p[e].l;
+#pragma unroll
+        for (uint32_t k = 0; k < 4; k++) {
+            float y[8];
+#pragma unroll
+            for (uint32_t d = 0; d < 8; d++) y[d] = u[8 * (k % 2) + d][2 * e + k / 2] * inv;
+            store8((bf16 *)(a + DA_ATT) + (uint64_t)(block * DB + j / 4) * DQ * HD + (4 * h + j % 4) * HD + 32 * t + 8 * k, y);
+        }
+    }
 }

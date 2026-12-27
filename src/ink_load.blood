@@ -13,12 +13,14 @@ pub struct InkModel {
     priv g: Gpu
     pub w: InkWeights
     pub s: InkScratch
+    /// Whether the weights of the drafter follow those of the model.
+    pub drafter: bool
     pub weights: Buf
     priv pipes: Vec<Pipe>
     pub load_ms: u64
 }
 
-priv struct Plan { tensors: Map<str, StTensor>, steps: Vec<LoadStep>, bytes: u64, count: u64 }
+pub struct Plan { tensors: Map<str, StTensor>, steps: Vec<LoadStep>, bytes: u64, count: u64 }
 
 priv const HEAD_LIMIT: u64 = 16_777_216
 priv const STAGE_BYTES: u64 = 1_073_741_824
@@ -109,7 +111,7 @@ priv fn Plan.take(mut p: Plan, name: str, dtype: str, shape: [u64]) -> u64 fails
 }
 
 /// Plans a copy of the whole tensor to `dst`.
-priv fn Plan.raw(mut p: Plan, name: str, dtype: str, shape: [u64], dst: u64) fails { GpuError } {
+pub fn Plan.raw(mut p: Plan, name: str, dtype: str, shape: [u64], dst: u64) fails { GpuError } {
     let src = p.take(name, dtype, shape)?
     let len = dtype_bytes(dtype)
     for x in shape { len *= x }
@@ -117,12 +119,20 @@ priv fn Plan.raw(mut p: Plan, name: str, dtype: str, shape: [u64], dst: u64) fai
 }
 
 /// Plans a copy of a matrix whose last dimension is the input, packed at `dst`.
-priv fn Plan.pack(mut p: Plan, name: str, dtype: str, shape: [u64], dst: u64) fails { GpuError } {
+pub fn Plan.pack(mut p: Plan, name: str, dtype: str, shape: [u64], dst: u64) fails { GpuError } {
     let src = p.take(name, dtype, shape)?
     let rows: u64 = 1
     for i in 0u64..shape.len() - 1 { rows *= shape[i] }
     let len = rows * shape[shape.len() - 1] * dtype_bytes(dtype)
     p.steps.push(LoadStep { src, len, dst, rows, kind: if dtype == "BF16" { 0 } else { 1 } })
+}
+
+/// Fails when the file has a tensor that the plan does not use. Those that start with `skip` do not count.
+pub fn Plan.all_used(p: Plan, skip: str) fails { GpuError } {
+    for name in p.tensors.keys_view() {
+        let .Some(t) = p.tensors.get_view(name) else { continue }
+        if !t.used && (skip == "" || !name.starts_with(skip)) { fail bad("unexpected tensor $name") }
+    }
 }
 
 priv fn Plan.layer(mut p: Plan, w: InkWeights, l: u64) fails { GpuError } {
@@ -212,10 +222,7 @@ priv fn plan_load(tensors: Map<str, StTensor>, w: InkWeights) -> Plan fails { Gp
             p.steps.push(LoadStep { src: x.0, len: row, dst: dst + x.1 * row, rows: 0, kind: 0 })
         }
     }
-    for name in p.tensors.keys_view() {
-        let .Some(t) = p.tensors.get_view(name) else { continue }
-        if !t.used && !name.starts_with("model.visual.") { fail bad("unexpected tensor $name") }
-    }
+    p.all_used("model.visual.")?
     p
 }
 
@@ -258,19 +265,26 @@ priv fn check_config(dir: str) needs { std.sys.Fs } fails { GpuError } {
 }
 
 /// The path of the weights, where their data starts, and the plan to load them. Reads no weights.
-priv struct InkFile { path: str, base: u64, plan: Plan }
+pub struct InkFile { path: str, base: u64, plan: Plan }
 
 priv fn open_file(dir: str) -> InkFile needs { std.sys.Fs } fails { GpuError } {
     check_config(dir)?
-    let path = "$dir/model-00001-of-00001.safetensors"
+    let head = file_head("$dir/model-00001-of-00001.safetensors")?
+    InkFile { path: head.path, base: head.base, plan: plan_load(head.tensors, InkWeights.new())? }
+}
+
+/// A file, its tensors, and where their data starts.
+pub struct FileHead { path: str, base: u64, tensors: Map<str, StTensor> }
+
+/// Reads the header of a safetensors file.
+pub fn file_head(path: str) -> FileHead needs { std.sys.Fs } fails { GpuError } {
     let size = file_size(path)?
     if size < 8 { fail bad("$path is too short") }
     let first = read_part(path, 0, 8)?
     let head: u64 = 0
     for i in 0u64..8 { head = head | (first[i].to_u64() << (8 * i)) }
     if head > HEAD_LIMIT || head > size - 8 { fail bad("$path has a bad header length") }
-    let plan = plan_load(parse_tensors(read_part(path, 8, head)?, size - 8 - head)?, InkWeights.new())?
-    InkFile { path, base: 8 + head, plan }
+    FileHead { path: path.clone(), base: 8 + head, tensors: parse_tensors(read_part(path, 8, head)?, size - 8 - head)? }
 }
 
 /// What `blood_cpp info DIR --inkling` prints.
@@ -280,44 +294,53 @@ pub fn ink_info(dir: str) -> str needs { std.sys.Fs } fails { GpuError } {
     "model Inkling 2 Mini\nlayers $INK_LAYERS (layers 6 to 17 run 3 times, $INK_VISITS visits per token)\nwidth $INK_D, 24 query heads, 8 key and value heads of 128\nexperts 128 per layer, 8 per token (layers 0 to 19 NVFP4, 20 to 23 MXFP8)\ntokens $INK_VOCAB\npositions at most $INK_POSITIONS\ntensors in the file ${f.plan.tensors.len()}, in use ${f.plan.count} (${f.plan.bytes} bytes)\nGPU memory for weights ${w.layer(INK_LAYERS)} bytes\n"
 }
 
-/// Opens a model directory. With `check`, it also compares every packed matrix with the bytes of the file.
-pub fn InkModel.open(g: Gpu, dir: str, check: bool) -> InkModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
+/// Opens a model directory, and the one of its drafter unless `drafter` is empty. With `check`, it also compares every packed
+/// matrix with the bytes of the file.
+pub fn InkModel.open(g: Gpu, dir: str, drafter: str, check: bool) -> InkModel needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let t0 = std.perf.now_ns()
     let w = InkWeights.new()
     let s = InkScratch.new()
-    let f = open_file(dir)?
-    let path = f.path.clone()
-    let base = f.base
+    let d = InkDraftWeights.new(w.layer(INK_LAYERS))
+    let files: Vec<InkFile> = [open_file(dir)?]
+    if drafter != "" { files.push(ink_open_drafter(drafter, d)?) }
     let none: Buf = g.buffer(65536)?
     let step = g.buffer(65536)?
-    layout_check(g, w, s, none, step)?
-    let weights = g.buffer(w.layer(INK_LAYERS))?
+    layout_check(g, w, s, d, none, step)?
+    let weights = g.buffer(if drafter == "" { w.layer(INK_LAYERS) } else { d.end() })?
     let stage = g.buffer(STAGE_BYTES)?
     let pack = g.pipeline("ik_pack", [0, 0, 0, 0, 0])?
     let verify = g.pipeline("ik_pack_check", [0, 0, 0, 0, 0])?
     let held: Vec<LoadStep> = []
     let used: u64 = 0
-    for x in f.plan.steps {
-        if x.rows == 0 {
-            weights.upload(x.dst, path, base + x.src, x.len)?
-            continue
+    for f in files {
+        for x in f.plan.steps {
+            if x.rows == 0 {
+                weights.upload(x.dst, f.path, f.base + x.src, x.len)?
+                continue
+            }
+            if x.len > STAGE_BYTES { fail bad("a matrix does not fit in the staging memory") }
+            if used + x.len > STAGE_BYTES || held.len() == 512 {
+                pack_all(g, held, weights, stage, step, pack, verify, check)?
+                held.clear()
+                used = 0
+            }
+            stage.upload(used, f.path, f.base + x.src, x.len)?
+            held.push(x)
+            used = up256(used + x.len)
         }
-        if x.len > STAGE_BYTES { fail bad("a matrix does not fit in the staging memory") }
-        if used + x.len > STAGE_BYTES || held.len() == 512 {
-            pack_all(g, held, weights, stage, step, pack, verify, check)?
-            held.clear()
-            used = 0
-        }
-        stage.upload(used, path, base + x.src, x.len)?
-        held.push(x)
-        used = up256(used + x.len)
     }
     pack_all(g, held, weights, stage, step, pack, verify, check)?
     stage.release()
     none.release()
     step.release()
     let pipes = ink_pipes(g)?
-    InkModel { g, w, s, weights, pipes, load_ms: (std.perf.now_ns() - t0) / 1_000_000 }
+    InkModel { g, w, s, drafter: drafter != "", weights, pipes, load_ms: (std.perf.now_ns() - t0) / 1_000_000 }
+}
+
+/// Bytes of the packed weights, with those of the drafter.
+pub fn InkModel.weight_bytes(m: InkModel) -> u64 {
+    let end = m.w.layer(INK_LAYERS)
+    if m.drafter { InkDraftWeights.new(end).end() } else { end }
 }
 
 /// Packs the matrices that lie one after another in `stage`.
@@ -340,7 +363,7 @@ priv fn pack_all(g: Gpu, held: [LoadStep], weights: Buf, stage: Buf, step: Buf, 
             e.buf(0, weights, 0)?
             e.buf(1, stage, 0)?
             e.buf(2, step, i * 128)?
-            e.params(3, [0u32; 22])?
+            e.params(3, [0u32; 26])?
             e.dispatch([4096, 1, 1], [256, 1, 1])?
         }
         e.submit()?
@@ -357,17 +380,17 @@ priv fn pack_all(g: Gpu, held: [LoadStep], weights: Buf, stage: Buf, step: Buf, 
 }
 
 /// Fails when the kernels were built with other offsets than this file.
-priv fn layout_check(g: Gpu, w: InkWeights, s: InkScratch, arena: Buf, step: Buf) needs { GpuSys } fails { GpuError } {
+priv fn layout_check(g: Gpu, w: InkWeights, s: InkScratch, d: InkDraftWeights, arena: Buf, step: Buf) needs { GpuSys } fails { GpuError } {
     let e = g.begin()?
     e.pipe(g.pipeline("ik_layout", [0, 0, 0, 0, 0])?)?
     e.buf(0, step, 0)?
     e.buf(1, arena, 0)?
     e.buf(2, step, 0)?
-    e.params(3, [0u32; 22])?
+    e.params(3, [0u32; 26])?
     e.dispatch([1, 1, 1], [256, 1, 1])?
     e.submit()?
     let _span = e.wait()?
-    let want = ink_layout_words(w, s)
+    let want = ink_layout_words(w, s, d)
     let back: Vec<u8> = Vec.filled(8 * (want.len() + 1), 0u8)
     arena.read(0, mut back)?
     for i in 0u64..=want.len() {

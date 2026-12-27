@@ -7,7 +7,7 @@
 //                  them, so that it can read its inputs with one 16-byte load.
 //   codes (kind 1): the natural order of the product, which ties inputs to block scales.
 // Block scales stay in row order.
-#include "ink.cuh"
+#include "draft.cuh"
 
 // The word of a packed matrix that holds word k of row r.
 static __device__ __forceinline__ uint64_t ik_packed_word(uint32_t r, uint32_t k, uint32_t chunks, uint32_t kind) {
@@ -41,24 +41,16 @@ extern "C" __global__ void ik_pack_check(IK_ARGS) {
     if (bad) atomicAdd((uint32_t *)(s + sizeof(ik::InkPack)), bad);
 }
 
-namespace ik {
-// The finalizer of SplitMix64.
-static __device__ __forceinline__ uint64_t mix64(uint64_t x) {
-    x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9ull;
-    x = (x ^ x >> 27) * 0x94D049BB133111EBull;
-    return x ^ x >> 31;
-}
-} // namespace ik
-
 // Copies what the prefix caches hold of n tokens to one array in w (op 0), or back (op 1), or only reads the array (op 2), and
 // adds the digests of the array to the InkSnap. The array has 16-byte units: rows of n keys or values of each FULL cache, rows
-// of the last 1,024 of each SWA cache, and the last 3 positions of each convolution history. grid (any); block 256
+// of the last 1,024 of each SWA cache, the last 3 positions of each convolution history, and with a drafter rows of the last
+// 2,048 keys and values of its layers. grid (any); block 256
 extern "C" __global__ void ik_snap(IK_ARGS) {
     using namespace ik;
     InkSnap *p = (InkSnap *)s;
     const uint64_t n = p->n, units = p->units;
-    const uint32_t op = p->op, near = min(p->n, EXTENT), old = min(p->n, 3u);
-    const uint64_t full = n * 16, fulls = 8 * 2 * HK * full, swa = near * 16, swas = 40 * 2 * HK * swa, conv = CONV_WIDTH / 8;
+    const uint32_t op = p->op, near = min(p->n, EXTENT), old = min(p->n, 3u), late = min(p->n, DWIN);
+    const uint64_t full = n * 16, fulls = 8 * 2 * HK * full, swa = near * 16, swas = 40 * 2 * HK * swa, conv = CONV_WIDTH / 8, convs = 48 * old * conv, side = late * 16;
     uint64_t sum[2] = {0, 0};
     for (uint64_t i = blockIdx.x * 256ull + threadIdx.x; i < units; i += gridDim.x * 256ull) {
         uint4 x;
@@ -69,9 +61,12 @@ extern "C" __global__ void ik_snap(IK_ARGS) {
             else if (i < fulls + swas) {
                 const uint64_t j = i - fulls, pos = n - near + j % swa / 16;
                 at = a + geo.swa_prefix + ((j / swa * geo.swa_prefix_cap + pos % geo.swa_prefix_cap) * 16 + j % 16) * 16;
-            } else {
+            } else if (i < fulls + swas + convs) {
                 const uint64_t j = i - fulls - swas, pos = n - old + j / conv % old;
                 at = a + geo.conv_prefix + ((j / conv / old * 16 + pos % 16) * conv + j % conv) * 16;
+            } else {
+                const uint64_t j = i - fulls - swas - convs, pos = n - late + j % side / 16;
+                at = a + geo.draft + ((j / side * DWIN + pos % DWIN) * 16 + j % 16) * 16;
             }
             uint4 *file = (uint4 *)w + i;
             x = op == 0 ? *(uint4 *)at : *file;
@@ -92,7 +87,10 @@ extern "C" __global__ void ik_layout(IK_ARGS) {
         L_PROJ, L_WO, L_GATE, L_GATE_BIAS, L_ATTN_NORM, L_MLP_NORM, L_Q_SCALE, L_R_SCALE, L_REL, L_K_CONV, L_V_CONV,
         L_ATTN_CONV, L_MLP_CONV, L_ATTN_QUERY, L_MLP_QUERY, L_MSG_QUERY, L_CTRL_DOWN, L_CTRL_UP, L_AMAX13, L_DEN13, L_AMAX2,
         L_DEN2, L_W13, l_s13(false), l_w2(false), l_s2(false), l_s13(true), l_w2(true), l_s2(true),
-        A_XIN, A_RLOG, A_IDS, A_LOGITS, A_CACHES, S_OUT,
+        A_XIN, A_RLOG, A_IDS, A_LOGITS, A_TAP, A_CACHES, S_OUT, DA_TOP,
+        W_ALL + DW_FC, W_ALL + DW_FC_NORM, W_ALL + DW_KV, W_ALL + DW_NORM, W_ALL + DW_HID, W_ALL + DW_PRED, W_ALL + DW_SUCC, W_ALL + DW_LAYERS,
+        W_ALL + DW_LAYERS + DL_ALL, W_ALL + DW_ALL,
+        DL_Q, DL_O, DL_UP, DL_DOWN, DL_COEF, DL_BASE, DL_NORM, DL_HEAD_NORM, DRING_BYTES,
     };
     const uint32_t n = sizeof v / sizeof v[0];
     if (threadIdx.x == 0) *(uint64_t *)a = n;

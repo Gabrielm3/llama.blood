@@ -82,7 +82,7 @@ priv fn sift(mut h: Vec<Cand>, at: u64) {
 }
 
 /// The `k` best candidates, best first.
-priv fn top(logits: [f32], k: u64) -> Vec<Cand> {
+pub fn top(logits: [f32], k: u64) -> Vec<Cand> {
     let h: Vec<Cand> = []
     for i in 0u64..k { h.push(Cand { id: i.to_u32(), logit: logits[i], p: 0.0f32 }) }
     let i = k / 2

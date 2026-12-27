@@ -46,9 +46,9 @@ test "a snapshot belongs to one model, one text, and one length" {
     let id: [u8; 32] = [7u8; 32]
     let ids: Vec<u32> = [i for i in 0u32..600]
     let key = ink_snap_key(id, ids)
-    let head = ink_snap_head(key, 600, [11u64, 12u64])
+    let head = ink_snap_head(key, 600, 5000, [11u64, 12u64])
     assert head.len() == 104
-    assert ink_snap_check(head, key, 600)? == [11u64, 12u64]
+    assert ink_snap_check(head, key, 600, 5000)? == [11u64, 12u64]
     let other: [u8; 32] = [8u8; 32]
     assert snap_error(head, ink_snap_key(other, ids), 600) == "wrong header"
     assert snap_error(head, ink_snap_key(id, ids[0..599]), 600) == "wrong header"
@@ -62,14 +62,111 @@ test "a snapshot belongs to one model, one text, and one length" {
 }
 
 test "a snapshot has all FULL positions, 1,024 SWA positions, and 3 of each convolution" {
-    assert ink_snap_bytes(1) == 4096 * 48 + 13312 * 48
-    assert ink_snap_bytes(1024) == 4096 * 48 * 1024 + 13312 * 48 * 3
-    assert ink_snap_bytes(32768) == 4096 * (8 * 32768 + 40 * 1024) + 13312 * 48 * 3
+    assert ink_snap_bytes(1, false) == 4096 * 48 + 13312 * 48
+    assert ink_snap_bytes(1024, false) == 4096 * 48 * 1024 + 13312 * 48 * 3
+    assert ink_snap_bytes(1024, true) == ink_snap_bytes(1024, false) + 20480 * 1024
+    assert ink_snap_bytes(32768, true) == ink_snap_bytes(32768, false) + 20480 * 2048
+    assert ink_snap_bytes(32768, false) == 4096 * (8 * 32768 + 40 * 1024) + 13312 * 48 * 3
 }
 
 priv fn snap_error(head: [u8], key: [u8; 32], n: u64) -> str {
     try {
-        let _d = ink_snap_check(head, key, n)?
+        let _d = ink_snap_check(head, key, n, 5000)?
         ""
     } catch { GpuError { message } => message }
+}
+
+priv fn row(pick: u32, pick_z: f32, next_z: f32) -> InkOut { InkOut { id: pick, id2: 0, top: pick_z, top2: 0.0f32, pick, pick_z, next_z, sum: 0.0f32 } }
+
+priv fn picks(v: Vec<InkOut>) -> Vec<u32> { [x.pick for x in v] }
+
+test "guesses stay up to the first wrong one, and the model's own token follows" {
+    let rows = [row(5, 2.0f32, 2.0f32), row(6, 3.0f32, 3.0f32), row(7, 1.0f32, 0.5f32), row(8, 4.0f32, 0.0f32)]
+    assert picks(ink_accept(rows, [5u32, 6, 7], false)) == [5u32, 6, 7, 8]
+    assert picks(ink_accept(rows, [5u32, 9, 7], false)) == [5u32, 6]
+    assert picks(ink_accept(rows, [9u32, 6, 7], false)) == [5u32]
+    let none: Vec<u32> = []
+    assert picks(ink_accept(rows[0..1], none, false)) == [5u32]
+    // Lax also keeps a guess whose logit is not below that of the draw. The third guess is below.
+    let lax = [row(5, 2.0f32, 2.5f32), row(6, 3.0f32, 3.0f32), row(7, 1.0f32, 0.5f32), row(8, 4.0f32, 0.0f32)]
+    assert picks(ink_accept(lax, [1u32, 6, 3], true)) == [1u32, 6, 7]
+    assert ink_accept(lax, [1u32, 6, 3], true)[0].pick_z == 2.5f32
+    assert picks(ink_accept(lax, [1u32, 6, 3], false)) == [5u32]
+}
+
+test "a round checks sure guesses, and doubtful ones only when they are cheap" {
+    let p = InkPace.new(4096)
+    let sure: Vec<InkGuess> = [InkGuess { id: i, sure: 0.99f32 } for i in 0u32..7]
+    let unsure: Vec<InkGuess> = [InkGuess { id: i, sure: 0.1f32 } for i in 0u32..7]
+    assert p.choose([sure.clone()], [7u64]) == [7u64]
+    assert p.choose([sure.clone()], [3u64]) == [3u64]
+    assert p.choose([unsure.clone()], [7u64]) == [0u64]
+    let both = p.choose([sure.clone(), unsure.clone()], [7u64, 7])
+    assert both[0] == 7 && both[1] <= 1
+    // Guesses that keep failing at a place count for less there.
+    for _i in 0u64..400 { for k in 0u64..7 { p.saw_guess(k, 0.99, false) } }
+    assert p.choose([sure.clone()], [7u64]) == [0u64]
+}
+
+test "the time of a step is learned, and lies between that of its neighbors" {
+    let p = InkPace.new(0)
+    assert p.step_ms(1) == 5.5 && p.step_ms(16) == 15.0 && p.step_ms(128) == 31.0
+    assert p.step_ms(24) > p.step_ms(16) && p.step_ms(24) < p.step_ms(32)
+    for _i in 0u64..60 { p.saw_step(16, 20.0) }
+    assert std.num.max(p.step_ms(16) - 20.0, 20.0 - p.step_ms(16)) < 0.1
+    assert p.step_ms(1) == 5.5
+}
+
+test "filters keep the tokens that the sampler of the other models keeps" {
+    let rng = std.rand.seeded(3)
+    let settled: u64 = 0
+    for _t in 0u64..60 {
+        let spread = 1.0 + 6.0 * rng.unit()
+        let logits: Vec<f32> = [((rng.unit() + rng.unit() + rng.unit() - 1.5) * spread * 4.0).to_f32() for _i in 0u64..500]
+        let sum = 0.0f64
+        for x in logits { sum += std.f64.exp(x.to_f64() - 30.0) }
+        for d in [
+            InkDraw { temperature: 0.7f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, seed: 1 }, InkDraw { temperature: 1.0f32, top_k: 0, top_p: 0.9f32, min_p: 0.0f32, seed: 1 },
+            InkDraw { temperature: 1.3f32, top_k: 0, top_p: 1.0f32, min_p: 0.02f32, seed: 1 }, InkDraw { temperature: 1.0f32, top_k: 200, top_p: 0.99f32, min_p: 0.0f32, seed: 1 },
+        ] {
+            let want = Sampler.new(SampleParams { temperature: d.temperature, top_k: d.top_k, top_p: d.top_p, min_p: d.min_p, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 }).dist(mut logits.clone())?
+            let all = top(logits, 500)
+            assert ink_keep(all, sum, d, true) is .Some(n) && n == want.len()
+            // 64 tokens give the same answer, or none.
+            if ink_keep(all[0..64], sum, d, false) is .Some(m) {
+                assert m == want.len()
+                settled += 1
+            } else { assert want.len() > 64 || d.top_k > 64 }
+        }
+    }
+    assert settled > 60
+}
+
+test "draws with filters follow the probabilities, and depend on the seed and the position alone" {
+    let from = [Cand { id: 11, logit: 2.0f32, p: 0.0f32 }, Cand { id: 7, logit: 1.0f32, p: 0.0f32 }, Cand { id: 200000, logit: 0.0f32, p: 0.0f32 }]
+    let d = InkDraw { temperature: 0.8f32, top_k: 3, top_p: 1.0f32, min_p: 0.0f32, seed: 42 }
+    let n: Vec<f64> = [0.0f64, 0.0, 0.0]
+    for pos in 0u64..40_000 { n[ink_draw(from, d, pos)] += 1.0 }
+    let w: Vec<f64> = [std.f64.exp(2.0 / 0.8), std.f64.exp(1.0 / 0.8), 1.0f64]
+    let off = 0.0f64
+    for i in 0u64..3 {
+        let want = 40_000.0 * w[i] / (w[0] + w[1] + w[2])
+        off += (n[i] - want) * (n[i] - want) / want
+    }
+    // Chi square with 2 degrees of freedom: 13.8 has a chance of 0.1%.
+    assert off < 13.8
+    let swapped = [from[2], from[0], from[1]]
+    for pos in 0u64..100 { assert swapped[ink_draw(swapped, d, pos)].id == from[ink_draw(from, d, pos)].id }
+}
+
+test "the speculation flags" {
+    let off = ink_spec_flags("/m/Ink", "", "", "")?
+    assert(off.0 is .Off && off.1 == "")
+    let on = ink_spec_flags("/m/Ink/", "dflash2", "", "")?
+    assert(on.0 is .Exact && on.1 == "/m/Ink-DFlash2")
+    let lax = ink_spec_flags("/m/Ink", "dflash2", "/d", "mze")?
+    assert(lax.0 is .Lax && lax.1 == "/d")
+    assert((try ink_spec_flags("/m/Ink", "", "", "ze")) is .Err(_))
+    assert((try ink_spec_flags("/m/Ink", "eagle", "", "")) is .Err(_))
+    assert((try ink_spec_flags("/m/Ink", "dflash2", "", "fast")) is .Err(_))
 }
