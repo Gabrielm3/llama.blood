@@ -9,8 +9,8 @@
   modal run bench/modal_inkling.py::reference --stages probe,oracle,baseline     the vLLM image, on the GPU
   modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,replay,text,llama,vram     our build and llama.cpp, on the GPU
                                                 Also matrix, crowd32, and crowd64 (speculation, 1 to 64 agents), agents:MODE, agents32:MODE, and agents64:MODE (over HTTP),
-                                                replies:MODE and niah:MODE (quality), with a MODE of SPEC
-  modal run bench/modal_inkling.py::questions --cmd prompts   the prompts of the quality checks. --cmd ze:vllm_plain scores replies. No GPU
+                                                replies:MODE, rest:MODE (the other 64 problems of HumanEval), and niah:MODE (quality), with a MODE of SPEC
+  modal run bench/modal_inkling.py::questions --cmd prompts   the prompts of the quality checks, or --cmd rest. --cmd ze:vllm_plain scores replies, --cmd rest:ze:vllm_plain those of rest. No GPU
   modal run bench/modal_inkling.py::build_h100                                   the same for the H100, no GPU. ours, reference, and check take --h100
   modal run bench/modal_inkling.py::memcheck                                     compute-sanitizer, on an H100. --checks memcheck,racecheck:racecheck
                                                 picks some of CHECKS, and --cover "" skips the list of kernels that the jobs reach
@@ -44,6 +44,7 @@ H100_USD_PER_S = 0.00129
 MODEL = "/vol/models/Inkling-2-Mini"
 DRAFTER = "/vol/models/Inkling-2-Mini-DFlash2"
 WITH_DRAFTER = ("matrix", "sweep", "crowd32", "crowd64", "rollback", "taps", "draft", "spec", "spec_drawn", "headline", "headline_times")
+QUALITY = {"replies": "prompts", "rest": "rest"}  # stage: file of its prompts in /results/quality
 LIMIT = {"matrix": 300, "crowd32": 150, "crowd64": 200, "rollback": 90, "spec": 150, "spec_drawn": 120, "headline": 150, "headline_times": 60, "times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
 HTTP = "mkdir -p /tmp/http && cp /results/bin/*.py /tmp/http/ && timeout {} python3 /tmp/http/ink_http.py {} {}/{}.json m {}"
 SPEC = {"plain": "", "ze": "--spec dflash2", "mze": "--spec dflash2 --ze-mode mze", "sb": "--spec dflash2 --ze-mode sb", "sb60": "--spec dflash2 --ze-mode sb:0.6"}
@@ -244,14 +245,17 @@ def prompt():
 
 @app.function(image=llama, timeout=900, cpu=8, volumes=VOLUMES)
 def quality(cmd: str, script: str):
-    """prompts: the prompts of the quality checks. score NAME...: the scores of the replies."""
+    """prompts, rest: the prompts of the quality checks. NAME:..., rest:NAME:...: the scores of the replies."""
     open("/tmp/ink_quality.py", "w").write(script)
     if cmd == "prompts":
         run("mkdir -p /results/quality && python3 -I /tmp/ink_quality.py prompts /results/quality/prompts.json", 0, "prompts: PASS")
         run(f"cd /verify && venv/bin/python -m inkling_verify.benchmarks.niah prepare --data-dir /results/quality/niah_data --tokenizer {MODEL} --context-lengths 4096 32768 65536 131072 --depths 0 25 50 75 100 --samples-per-cell 3")
+    elif cmd == "rest":
+        run("python3 -I /tmp/ink_quality.py rest /results/quality/rest.json", 0, "rest: PASS")
     else:
-        files = " ".join(f"/results/ours/replies_{x}.json" for x in cmd.split(":"))
-        run(f"cp /results/bin/blood_cpp /tmp/ && chmod +x /tmp/blood_cpp && python3 -I /tmp/ink_quality.py score /results/quality/prompts.json /tmp/blood_cpp {MODEL} {files}")
+        kind, names = ("rest", cmd[5:]) if cmd.startswith("rest:") else ("replies", cmd)
+        files = " ".join(f"/results/ours/{kind}_{x}.json" for x in names.split(":"))
+        run(f"cp /results/bin/blood_cpp /tmp/ && chmod +x /tmp/blood_cpp && python3 -I /tmp/ink_quality.py score /results/quality/{QUALITY[kind]}.json /tmp/blood_cpp {MODEL} {files}")
     results.commit()
 
 
@@ -311,8 +315,8 @@ def reference_work(stages: list[str], tag: str, usd_per_s: float) -> float:
             kind, _, name = s.partition(":")
             if kind == "agents":
                 run(HTTP.format(420, "agents", out, f"agents_vllm_{name}", f"/results/headline/repo_32k.txt 16 {'0' if name == 'plain' else '0,1'} 3 0 {VLLM}{VLLM_SPEC[name]}"))
-            elif kind == "replies":
-                run(HTTP.format(600, "replies", out, f"replies_vllm_{name}", f"/results/quality/prompts.json 16 {VLLM}{VLLM_SPEC[name]}"), 0, "replies: PASS")
+            elif kind in QUALITY:
+                run(HTTP.format(600, "replies", out, f"{kind}_vllm_{name}", f"/results/quality/{QUALITY[kind]}.json 16 {VLLM}{VLLM_SPEC[name]}"), 0, "replies: PASS")
             elif s == "probe":
                 run("cp /results/bin/ink_probe /tmp/p && chmod +x /tmp/p && /tmp/p | tee /results/probe.json")
             else:
@@ -381,8 +385,8 @@ def work(stages: list[str], tag: str, usd_per_s: float) -> float:
                 # 16 coding agents on one repository with 512 new tokens each: cold, 3 times warm for each temperature, and after a restart.
                 # At temperature 0, the other modes are ze.
                 run("rm -rf /tmp/kv && " + HTTP.format(200, "agents", out, f"{kind}_{name}", f"/results/headline/repo_32k.txt {kind[6:] or 16} {'0,1' if name in ('plain', 'ze') else 1} 3 1 {server} --ctx 40000 --tail 2048 --agents {kind[6:] or 16}"))
-            elif kind == "replies":
-                run("rm -rf /tmp/kv && " + HTTP.format(400, "replies", out, f"replies_{name}", f"/results/quality/prompts.json 16 {server} --ctx 8192 --tail 8192"), 0, "replies: PASS")
+            elif kind in QUALITY:
+                run("rm -rf /tmp/kv && " + HTTP.format(400, "replies", out, f"{kind}_{name}", f"/results/quality/{QUALITY[kind]}.json 16 {server} --ctx 8192 --tail 8192"), 0, "replies: PASS")
             elif kind == "niah":
                 # The retrieval test of inkling-verify: 15 prompts each of 4K, 32K, 64K, and 128K tokens. The model thinks at effort none
                 # too, so a reply needs more than 128 tokens. The default limit of the test is 4,096. Then the speed of one stream.

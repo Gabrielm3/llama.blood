@@ -1,6 +1,7 @@
 """Does Inkling 2 Mini answer as well here as in the reference? The same prompts go to both servers (bench/ink_http.py replies).
 
   ink_quality.py prompts OUT.json                                 downloads the questions and writes the prompts
+  ink_quality.py rest OUT.json                                    the same for the other 64 problems of HumanEval alone
   ink_quality.py score PROMPTS.json BLOOD_CPP MODEL REPLIES.json...   scores the replies
 
 math: the first 100 questions of the GSM8K test set, right when the last number of the reply is the answer.
@@ -46,19 +47,31 @@ def get(url: str) -> bytes:
         return r.read()
 
 
+def code(first: int, last: int) -> list[dict]:
+    items = []
+    for i, line in enumerate(gzip.decompress(get(CODE)).decode().splitlines()[first:last], first):
+        x = json.loads(line)
+        items.append({"id": f"code{i}", "max_tokens": 3072, "start": x["prompt"], "test": x["test"] + f"\ncheck({x['entry_point']})\n",
+                      "prompt": f"Complete this Python function. Reply with the whole function, with its imports, in one code block.\n\n```python\n{x['prompt']}```"})
+    return items
+
+
 def prompts(out: str) -> None:
     items = []
     for i, line in enumerate(get(MATH).decode().splitlines()[:100]):
         x = json.loads(line)
         items.append({"id": f"math{i}", "max_tokens": 3072, "answer": x["answer"].split("####")[1].strip().replace(",", ""),
                       "prompt": x["question"] + "\n\nEnd your reply with a line that has only the final number."})
-    for i, line in enumerate(gzip.decompress(get(CODE)).decode().splitlines()[:100]):
-        x = json.loads(line)
-        items.append({"id": f"code{i}", "max_tokens": 3072, "start": x["prompt"], "test": x["test"] + f"\ncheck({x['entry_point']})\n",
-                      "prompt": f"Complete this Python function. Reply with the whole function, with its imports, in one code block.\n\n```python\n{x['prompt']}```"})
+    items += code(0, 100)
     items += [{"id": f"long{i}", "max_tokens": 4096, "prompt": x} for i, x in enumerate(LONG)]
     json.dump(items, open(out, "w"))
     print(f"prompts: PASS, {len(items)}")
+
+
+def rest(out: str) -> None:
+    items = code(100, 164)
+    json.dump(items, open(out, "w"))
+    print(f"rest: PASS, {len(items)}")
 
 
 def passes(item: dict, text: str) -> bool:
@@ -104,12 +117,15 @@ def score(prompts_path: str, binary: str, model: str, files: list[str]) -> None:
                 wrong[kind].append(x["id"])
         cut = [x["id"] for x in r["replies"] if x["why"] == "length"]
         n = len(r["replies"])
-        print(json.dumps({"file": f.split("/")[-1], "math": 100 - len(wrong["math"]), "code": 100 - len(wrong["code"]), "long without a loop": 20 - len(wrong["long"]),
+        right = {k: sum(x["id"].startswith(k) for x in r["replies"]) - len(wrong[k]) for k in wrong}
+        print(json.dumps({"file": f.split("/")[-1], "math": right["math"], "code": right["code"], "long without a loop": right["long"],
                           "replies": n, "mean tokens": round(r["tokens"] / n), "cut": cut, "wrong": wrong}))
 
 
 if __name__ == "__main__":
     if sys.argv[1] == "prompts":
         prompts(sys.argv[2])
+    elif sys.argv[1] == "rest":
+        rest(sys.argv[2])
     else:
         score(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5:])
