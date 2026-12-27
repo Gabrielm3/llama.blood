@@ -189,6 +189,19 @@ template <bool FP8, bool DOWN, uint32_t GROUPS> static __device__ __forceinline_
     }
 }
 
+// Loads for data that is used once: it is the first to leave the L2 cache. An expert is too large to stay there until the next
+// step, and would push out what the step still needs.
+static __device__ __forceinline__ uint64_t evict_first() {
+    uint64_t policy;
+    asm("createpolicy.fractional.L2::evict_first.b64 %0;" : "=l"(policy));
+    return policy;
+}
+static __device__ __forceinline__ uint4 load_once(const uint8_t *p, uint64_t policy) {
+    uint4 x;
+    asm volatile("ld.global.L2::cache_hint.v4.u32 {%0,%1,%2,%3}, [%4], %5;" : "=r"(x.x), "=r"(x.y), "=r"(x.z), "=r"(x.w) : "l"(p), "l"(policy));
+    return x;
+}
+
 // One panel of 16 outputs per warp, for the up to 8 * GROUPS rows of a job. U is the number of chunks in flight.
 template <bool FP8, bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __forceinline__ void expert_product(const uint8_t *w, uint8_t *a, const Consts &c) {
     constexpr uint32_t K = DOWN ? NE : D, CH = FP8 ? K / 32 : K / 64, SCALES = FP8 ? CH : 4 * CH, PER = FP8 ? 4 : 1;
@@ -210,13 +223,14 @@ template <bool FP8, bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __
         xt[j] = (const uint2 *)(DOWN ? a + A_AC + (uint64_t)slot * NE : a + A_XC + (uint64_t)(slot / 8) * D) + t;
         xs[j] = (const uint32_t *)(DOWN ? a + A_AS + (uint64_t)slot * 72 : a + A_XS + (uint64_t)(slot / 8) * 144);
     }
+    const uint64_t once = evict_first();
     for (uint32_t c0 = 0; c0 < CH; c0 += U) {
         uint4 p[U];
         uint2 b[GROUPS][U];
         uint32_t sa[U / PER], sb[GROUPS][U / PER];
 #pragma unroll
         for (uint32_t i = 0; i < U; i++) {
-            p[i] = *(const uint4 *)(code + (uint64_t)(c0 + i) * 512);
+            p[i] = load_once(code + (uint64_t)(c0 + i) * 512, once);
 #pragma unroll
             for (uint32_t j = 0; j < GROUPS; j++) b[j][i] = xt[j][(c0 + i) * 4];
         }
@@ -271,12 +285,13 @@ template <bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __forceinlin
     const uint32_t slot = job.slot[g + 8 * mine < n ? g + 8 * mine : 0]; // a missing row repeats the first one
     const uint4 *x = (const uint4 *)(a + (DOWN ? A_AW + (uint64_t)slot * NE * 2 : A_XW + (uint64_t)(slot / 8) * D * 2)) + 2 * t;
     float acc[GROUPS][4] = {};
+    const uint64_t once = evict_first();
     for (uint32_t c0 = 0; c0 < CH; c0 += U) {
         uint4 p[U], b[U][2];
         uint32_t sa[U];
 #pragma unroll
         for (uint32_t i = 0; i < U; i++) {
-            p[i] = code[(c0 + i) * 32];
+            p[i] = load_once((const uint8_t *)(code + (c0 + i) * 32), once);
             b[i][0] = x[(c0 + i) * 8];
             b[i][1] = x[(c0 + i) * 8 + 1];
             sa[i] = t < 2 ? scale[c0 + i] : 0;

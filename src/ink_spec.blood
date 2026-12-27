@@ -21,77 +21,118 @@ pub enum InkSpec { Off, Exact, Lax, Soft(f32) }
 
 /// What a round costs and what guesses are worth, measured while it runs. With these it checks as many guesses as pay off.
 pub struct InkPace {
-    /// Milliseconds of a step with 1, 2, 4 to 128 rows, and of a step of the drafter.
-    cost: [f64; 8]
-    draft: f64
-    /// By place: how many guesses stayed, and how many the drafter promised. Older rounds count less.
-    real: [f64; 7]
-    said: [f64; 7]
+    /// Milliseconds of a step with 1, 2, 4 to 512 rows, and of a step of the drafter for 1, 2, 4 to 64 lanes.
+    cost: [f64; 10]
+    draft: [f64; 7]
+    /// The length of the prefix that `cost` is for.
+    prefix_len: u64
+    /// By how sure the drafter was, in 8 steps: how many guesses were checked after others that all stayed, and how many of them
+    /// stayed. Older ones count less.
+    seen: [f64; 8]
+    real: [f64; 8]
+    /// Rounds with guesses so far.
+    tries: u64
     /// Tokens per millisecond of the last rounds with guesses, and how many plain steps come before the next try.
     rate: f64
     rest: u64
     wait: u64
 }
 
-/// Starts with times measured on an RTX PRO 6000 after 4K and 32K tokens.
+/// Times measured on an RTX PRO 6000 after 4K and 32K tokens.
+priv fn first_costs(prefix_len: u64) -> [f64; 10] {
+    let cost: [f64; 10] = [5.2, 6.5, 8.7, 10.6, 14.5, 18.3, 21.8, 25.5, 32.0, 43.0]
+    let more: [f64; 10] = [0.9, 0.9, 0.7, 0.5, 0.3, 0.3, 0.5, 1.0, 3.0, 7.5]
+    for i in 0u64..10 { cost[i] += more[i] * std.num.min(4.0, prefix_len.to_f64() / 32768.0) }
+    cost
+}
+
 pub fn InkPace.new(prefix_len: u64) -> InkPace {
-    let p = InkPace { cost: [5.5, 6.8, 9.0, 11.0, 15.0, 19.5, 26.0, 31.0], draft: 2.0, real: [8.0; 7], said: [8.0; 7], rate: 0.0, rest: 0, wait: 16 }
-    let more: [f64; 8] = [0.7, 0.7, 0.7, 1.0, 1.7, 2.0, 3.0, 6.0]
-    for i in 0u64..8 { p.cost[i] += more[i] * std.num.min(4.0, prefix_len.to_f64() / 32768.0) }
+    let p = InkPace { cost: first_costs(prefix_len), draft: [1.0, 1.2, 1.5, 1.9, 2.4, 3.2, 5.0], prefix_len, seen: [8.0; 8], real: [0.0; 8], tries: 0, rate: 0.0, rest: 0, wait: 16 }
+    for i in 0u64..8 { p.real[i] = i.to_f64() + 0.5 }
     p
 }
 
-/// The two entries of `cost` around `n` rows, and the weight of the second.
-priv fn between(n: u64) -> (u64, f64) {
+/// Goes on with another prefix. What it learned about the GPU and the drafter stays.
+pub fn InkPace.turn(mut p: InkPace, prefix_len: u64) {
+    let old = first_costs(p.prefix_len)
+    let new = first_costs(prefix_len)
+    for i in 0u64..10 { p.cost[i] *= new[i] / old[i] }
+    p.prefix_len = prefix_len
+    p.rate = 0.0
+    p.rest = 0
+    p.wait = 16
+}
+
+/// The two entries of a table for 1, 2, 4, ... around `n`, and the weight of the second. `last` is the last entry.
+priv fn between(n: u64, last: u64) -> (u64, f64) {
     let k: u64 = 0
-    while k < 6 && (2u64 << k) <= n { k += 1 }
+    while k + 1 < last && (2u64 << k) <= n { k += 1 }
     let low = (1u64 << k).to_f64()
     (k, std.num.min(1.0, (n.to_f64() - low) / low))
 }
 
-/// The expected milliseconds of a step with `n` rows.
+/// The expected milliseconds of a step with `n` rows, and of a step of the drafter for `lanes` lanes.
 pub fn InkPace.step_ms(p: InkPace, n: u64) -> f64 {
-    let at = between(n)
+    let at = between(n, 9)
     p.cost[at.0] * (1.0 - at.1) + p.cost[at.0 + 1] * at.1
 }
 
-/// Learns from a step of `n` rows that took `ms`.
-pub fn InkPace.saw_step(mut p: InkPace, n: u64, ms: f64) {
-    let at = between(n)
-    let off = ms / p.step_ms(n) - 1.0
-    // One slow step, for example the first of its shape, must not count much.
-    let small = std.num.max(-0.5, std.num.min(0.5, off)) * 0.2
-    p.cost[at.0] = p.cost[at.0] * (1.0 + small * (1.0 - at.1))
-    p.cost[at.0 + 1] = p.cost[at.0 + 1] * (1.0 + small * at.1)
+pub fn InkPace.draft_ms(p: InkPace, lanes: u64) -> f64 {
+    let at = between(lanes, 6)
+    p.draft[at.0] * (1.0 - at.1) + p.draft[at.0 + 1] * at.1
 }
 
-/// Whether a guess at `place` stayed, which the drafter had promised with probability `said`.
-pub fn InkPace.saw_guess(mut p: InkPace, place: u64, said: f64, stayed: bool) {
-    p.said[place] = p.said[place] * 0.98 + said
-    p.real[place] = p.real[place] * 0.98 + (if stayed { 1.0 } else { 0.0 })
+/// Learns from a step of `n` rows that took `ms`. A quarter of the news is about all steps: another GPU, or a slower one.
+pub fn InkPace.saw_step(mut p: InkPace, n: u64, ms: f64) {
+    let at = between(n, 9)
+    let news = learned(ms, p.step_ms(n))
+    for i in 0u64..10 { p.cost[i] *= 1.0 + news * (if i == at.0 { std.num.max(0.25, 1.0 - at.1) } else if i == at.0 + 1 { std.num.max(0.25, at.1) } else { 0.25 }) }
+}
+
+/// The same for a step of the drafter.
+pub fn InkPace.saw_draft(mut p: InkPace, lanes: u64, ms: f64) {
+    let news = learned(ms, p.draft_ms(lanes))
+    for i in 0u64..7 { p.draft[i] *= 1.0 + news }
+}
+
+/// How much to correct an expected time. One slow step, for example the first of its shape, must not count much.
+priv fn learned(ms: f64, want: f64) -> f64 { std.num.max(-0.5, std.num.min(0.5, ms / want - 1.0)) * 0.2 }
+
+/// Whether a guess stayed that the drafter was `sure` of. All guesses before it stayed.
+pub fn InkPace.saw_guess(mut p: InkPace, sure: f64, stayed: bool) {
+    let i = std.num.min(7, (sure * 8.0).to_u64())
+    p.seen[i] = p.seen[i] * 0.99 + 1.0
+    p.real[i] = p.real[i] * 0.99 + (if stayed { 1.0 } else { 0.0 })
+}
+
+/// The chance that such a guess stays, between those of the two nearest steps.
+priv fn InkPace.chance(p: InkPace, sure: f64) -> f64 {
+    let x = std.num.max(0.0, std.num.min(7.0, sure * 8.0 - 0.5))
+    let i = std.num.min(6, x.to_u64())
+    let w = x - i.to_f64()
+    p.real[i] / p.seen[i] * (1.0 - w) + p.real[i + 1] / p.seen[i + 1] * w
 }
 
 /// How many guesses of each lane to check, so that a round makes the most tokens per millisecond.
 pub fn InkPace.choose(p: InkPace, guesses: [Vec<InkGuess>], most: [u64]) -> Vec<u64> {
     let worth: Vec<(f64, u64)> = []
     for a in 0u64..guesses.len() {
-        let all = 1.0
+        // The chance that a guess and all before it stay. It never grows along a lane, so that no place is skipped.
         let chance = 1.0
         for i in 0u64..std.num.min(guesses[a].len(), most[a]) {
-            // The chance that this guess and all before it stay. It must not grow along a lane, so that no place is skipped.
-            all *= guesses[a][i].sure.to_f64()
-            chance = std.num.min(chance, all * p.real[i] / p.said[i])
+            chance *= p.chance(guesses[a][i].sure.to_f64())
             worth.push((chance, a))
         }
     }
     // A step has room for this many guesses at the most.
     worth.sort_by({ x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } })
     let made = guesses.len().to_f64()
-    let best = made / (p.draft + p.step_ms(guesses.len()))
+    let draft = p.draft_ms(guesses.len())
+    let best = made / (draft + p.step_ms(guesses.len()))
     let take: u64 = 0
     for i in 0u64..std.num.min(worth.len(), INK_FEW - guesses.len()) {
         made += worth[i].0
-        let rate = made / (p.draft + p.step_ms(guesses.len() + i + 1))
+        let rate = made / (draft + p.step_ms(guesses.len() + i + 1))
         if rate > best {
             best = rate
             take = i + 1
@@ -220,10 +261,11 @@ pub fn InkCrew.round(mut c: InkCrew, mut gr: InkGraph) -> Vec<Vec<InkOut>> needs
     for i in 0u64..(live.len() + at_once - 1) / at_once { guesses.append_cloned(gr.draft(live[i * at_once..std.num.min(live.len(), (i + 1) * at_once)], c.prefix_len, c.noise)?) }
     let t1 = std.perf.now_ns()
     c.draft_ns += t1 - t0
-    let ms = (t1 - t0).to_f64() / 1e6
-    c.pace.draft += (std.num.min(ms, 2.0 * c.pace.draft) - c.pace.draft) * 0.1
+    c.pace.saw_draft(live.len(), (t1 - t0).to_f64() / 1e6)
     let most: Vec<u64> = [std.num.min(l.room - 1, if auto { INK_BLOCK - 1 } else { std.num.min(c.width, INK_FEW / live.len()) - 1 }) for l in live]
-    let take = if auto { c.pace.choose(guesses, most) } else { most }
+    // A guess that is never checked teaches nothing. So the first two rounds and then every 64th check all guesses.
+    let take = if auto && c.pace.tries >= 2 && c.pace.tries % 64 != 0 { c.pace.choose(guesses, most) } else { most }
+    c.pace.tries += 1
     let ask: Vec<Vec<u32>> = []
     let at: u64 = 0
     for l in c.lanes {
@@ -240,11 +282,7 @@ pub fn InkCrew.round(mut c: InkCrew, mut gr: InkGraph) -> Vec<Vec<InkOut>> needs
     for a in 0u64..made.len() {
         if made[a].len() == 0 { continue }
         tokens += made[a].len()
-        let said = 1.0
-        for k in 0u64..take[i] {
-            said *= guesses[i][k].sure.to_f64()
-            c.pace.saw_guess(k, said, k + 1 < made[a].len())
-        }
+        for k in 0u64..std.num.min(take[i], made[a].len()) { c.pace.saw_guess(guesses[i][k].sure.to_f64(), k + 1 < made[a].len()) }
         i += 1
     }
     // Guessing that is slower than plain steps takes a rest, a longer one each time. It starts with some credit, so that one bad

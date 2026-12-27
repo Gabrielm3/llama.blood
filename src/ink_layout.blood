@@ -10,9 +10,11 @@ pub const INK_VOCAB_ROWS: u64 = 201024
 /// Rows the scratch holds, so the most tokens in one step.
 pub const INK_ROWS: u64 = 2048
 /// The most rows in one step that can have logits or that belong to more than one agent.
-pub const INK_FEW: u64 = 128
+pub const INK_FEW: u64 = 512
 /// Keys per attention partial.
 pub const INK_LEAF: u64 = 256
+/// Leaves per partial of the shared prefix in the layers that read all keys, when a step has many rows.
+pub const INK_CHUNK: u64 = 4
 /// The most positions of a prefix and a tail together.
 pub const INK_POSITIONS: u64 = 163_840
 /// Query heads, and the most jobs of a step.
@@ -21,7 +23,7 @@ priv const JOBS: u64 = 640
 /// `InkRow.agent` of a token of the shared prefix.
 pub const INK_PREFIX: u32 = 64
 /// The most agents that decode together.
-pub const INK_CREW: u64 = 32
+pub const INK_CREW: u64 = 64
 /// Layers from here on have MXFP8 experts.
 pub const INK_FP8_LAYER: u64 = 20
 /// bf16 values of convolution history per position.
@@ -160,7 +162,7 @@ pub fn ink_layout_words(w: InkWeights, s: InkScratch, d: InkDraftWeights) -> Vec
         w.attn_conv, w.mlp_conv, w.attn_query, w.mlp_query, w.msg_query, w.ctrl_down, w.ctrl_up, w.amax13, w.den13, w.amax2,
         w.den2, w.w13, w.s13(false), w.w2(false), w.s2(false), w.s13(true), w.w2(true), w.s2(true),
         s.xin, s.rlog, s.ids, s.logits, s.tap, s.caches, INK_OUTPUT_OFF, s.best,
-        d.fc, d.fc_norm, d.kv, d.norm, d.hid, d.pred, d.succ, d.layers, d.layers + d.layer_bytes, d.end(),
+        d.fc, d.fc_norm, d.kv, d.norm, d.hid, d.head, d.pred, d.succ, d.layers, d.layers + d.layer_bytes, d.end(),
         d.q, d.o, d.up, d.down, d.coef, d.base, d.norms, d.head_norm, INK_DRAFT_RING,
     ]
 }

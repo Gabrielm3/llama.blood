@@ -138,16 +138,18 @@ def jobs(cases_path, out):
               + [go("plain", 1.0)] + [go(f"{m}_w{w}_n0.5", 1.0, spec=m, width=w, noise=0.5) for m, w in (("ze", 8), ("ze", 0), ("mze", 8), ("mze", 0))])
         # The final matrix, 3 times over: the 4K prompt, a book, and a repository, with 1 and 16 agents. At temperature 0 all modes
         # are ze. The noise of the soft modes is 0, so that their KL divergence is exact.
-        texts = {"4k": (p4, suf), "book_32k": (p32, suf), "repo_32k": (repo, own + [own[(i + 5) % 16] + x for i, x in enumerate(own)])}
+        crowd = lambda s: s + [s[(i + k) % 16] + x for k in (5, 3, 9) for i, x in enumerate(s)]
+        texts = {"4k": (p4, crowd(suf)), "book_32k": (p32, suf), "repo_32k": (repo, crowd(own))}
         auto = lambda m, noise=0.5, width=0: {"spec": m, "width": width, "noise": noise}
         cell = lambda k, name, n, tag, t, **more: run(f"{name}_c{n}_{tag}_{k}", texts[name][0], texts[name][1][:n], 256 if n == 1 else 128, temperature=t, seed=100 * k + 11, snaps="/tmp/snaps", **more)
         modes = [("ze_t1", auto("ze")), ("mze_t1", auto("mze")), ("sb_t1", auto("sb:0.35", 0.0)), ("sb60_t1", auto("sb:0.6", 0.0))]
         write("matrix", [cell(k, name, n, tag, t, **more) for k in range(3) for name in texts for n in (1, 16)
                          for tag, t, more in [("plain", 0.0, {}), ("ze", 0.0, auto("ze"))] + [(tag, 1.0, x) for tag, x in modes] if t == 0 or name != "book_32k"])
-        # Which head start and how much noise are worth it, and 32 agents.
+        # Which head start and how much noise are worth it, and 32 and 64 agents.
         write("sweep", [cell(0, "repo_32k", 16, f"{m}_n{noise}_t1", 1.0, **auto(m, noise)) for m in ("sb:0.35", "sb:0.6", "sb:0.9") for noise in (0.0, 0.25, 0.5)])
-        write("crowd", [cell(k, "repo_32k", 32, tag, t, **more) for k in range(3)
-                        for tag, t, more in [("plain", 0.0, {}), ("ze", 0.0, auto("ze"))] + [(tag, 1.0, x) for tag, x in modes]])
+        for n in (32, 64):
+            write(f"crowd{n}", [cell(k, name, n, tag, t, **more) for k in range(3) for name in ("4k", "repo_32k")
+                                for tag, t, more in [("plain", 0.0, {}), ("ze", 0.0, auto("ze"))] + [(tag, 1.0, x) for tag, x in modes]])
     write("spec_drawn", spec("4k", p4, 1, 0.8, *drawn)[:1] + [host] + spec("4k", p4, 1, 0.8, *drawn) + spec("4k", p4, 16, 0.8, *drawn)
           + spec("usual", p4, 4, 0.7, *few, top_k=40, top_p=0.95, min_p=0.05) + spec("top_p", p4, 4, 1.0, *few, top_p=0.9))
     fill = lambda n: job(op="hidden", name="san_fill", ids=p4[:n], logits=True)
@@ -155,12 +157,13 @@ def jobs(cases_path, out):
     # Rounds of 8 rows per agent with the drafter, and draws with a filter.
     rounds = lambda n, agents, new: run("san_rounds", p4[:n], [x[:20] for x in suf[:agents]], new, **guess, temperature=0.8, top_k=40)
     # Past 128 rows, past 256 keys in the prefix and in a tail, past 8 agents, and a prefix that is long enough for a snapshot.
-    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2), rounds(257, 9, 8), kept("san_snap", p4[:600], 2)])
+    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2), rounds(257, 9, 8), rounds(1300, 3, 2), kept("san_snap", p4[:600], 2)])
     write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
     write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
     two = [x[:2] for x in suf[:2]]
-    # 9 rows reach the kernels for many rows, with blocks of 8 and of 16. 3 rows reach those for few.
-    write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2), run("san_shared5", p4[:3], two, 1), run("san_rounds", p4[:3], two, 2, **guess, temperature=0.8, top_k=40)])
+    # 9 rows reach the kernels for many rows, with blocks of 8 and of 16. 3 rows reach those for few. 24 rows after 257 tokens read
+    # the shared keys in ik_attn_wide.
+    write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2), run("san_shared5", p4[:3], two, 1), run("san_rounds", p4[:3], two, 2, **guess, temperature=0.8, top_k=40), run("san_wide", p4[:257], [x[:2] for x in suf[:3]], 2, **guess)])
 
 
 def nrmse(ours, ref):
@@ -412,7 +415,7 @@ KERNELS = ("ctrl_down_t1 ctrl_down_t4 ctrl_up_t1 ctrl_up_t8 ctrl_blend mlp_down_
            "wo_t1 wo_t4 wo_t8 mid router_t1 router_t4 router_t8 route group_8 group_32 up_t1 up_t4 act down_t1 down_t4 sum post post_summed fetch_next fetch_down proj_qkv_t1 proj_gate_t1 proj_qkv_t4 proj_gate_t4 history "
            "embed head_t1 head_t4 head_t8 argmax d_fc_t1 d_fc_t4 d_fc_t8 d_context d_kv_t1 d_kv_t4 d_kv_t8 d_keep top "
            "D_coef_t1 D_coef_t4 D_coef_t8 D_mix D_qkv_t1 D_qkv_t4 D_qkv_t8 D_keep D_attn D_o_t1 D_o_t4 D_o_t8 D_add D_mcoef_t1 D_mcoef_t4 D_mcoef_t8 D_mmix "
-           "D_up_t1 D_up_t4 D_up_t8 D_act D_down_t1 D_down_t4 D_down_t8 D_madd D_open D_hid D_top D_walk").split()
+           "D_up_t1 D_up_t4 D_up_t8 D_act D_down_t1 D_down_t4 D_down_t8 D_madd D_open D_hid D_top D_walk D_head_t1 D_head_t4 D_head_t8").split()
 
 
 def times(out, *names):

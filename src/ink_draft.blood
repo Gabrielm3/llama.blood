@@ -15,10 +15,10 @@ priv const COEF: u64 = 576
 /// Bytes of the caches of one stream: 2,048 positions.
 pub const INK_DRAFT_RING: u64 = KV_WIDTH * 2 * 2048
 
-/// Byte offsets of the packed weights of the drafter. Those of the second group are inside a layer.
+/// Byte offsets of the packed weights of the drafter. Its matrices have 8 bits per weight. Those of the second group are inside a layer.
 @derive(Copy)
 pub struct InkDraftWeights {
-    pub fc: u64, pub fc_norm: u64, pub kv: u64, pub norm: u64, pub hid: u64, pub pred: u64, pub succ: u64, pub layers: u64
+    pub fc: u64, pub fc_norm: u64, pub kv: u64, pub norm: u64, pub hid: u64, pub head: u64, pub pred: u64, pub succ: u64, pub layers: u64
     pub q: u64, pub o: u64, pub up: u64, pub down: u64, pub coef: u64, pub base: u64, pub norms: u64, pub head_norm: u64, pub layer_bytes: u64
 }
 
@@ -26,23 +26,24 @@ pub struct InkDraftWeights {
 pub fn InkDraftWeights.new(at: u64) -> InkDraftWeights {
     let d = INK_D
     let g = at
-    let fc = place(mut g, d * 4 * d * 2)
+    let fc = place(mut g, d * 4 * d)
     let fc_norm = place(mut g, d * 2)
-    let kv = place(mut g, KV_WIDTH * d * 2)
+    let kv = place(mut g, KV_WIDTH * d)
     let norm = place(mut g, d * 2)
-    let hid = place(mut g, RANK * d * 2)
+    let hid = place(mut g, RANK * d)
+    let head = place(mut g, INK_VOCAB_ROWS * d)
     let pred = place(mut g, INK_VOCAB_ROWS * RANK * 2)
     let succ = place(mut g, INK_VOCAB_ROWS * RANK * 2)
     let l: u64 = 0
-    let q = place(mut l, 4096 * d * 2)
-    let o = place(mut l, d * 4096 * 2)
-    let up = place(mut l, 2 * FF * d * 2)
-    let down = place(mut l, d * FF * 2)
-    let coef = place(mut l, 2 * up256(COEF * d * 2))
+    let q = place(mut l, 4096 * d)
+    let o = place(mut l, d * 4096)
+    let up = place(mut l, 2 * FF * d)
+    let down = place(mut l, d * FF)
+    let coef = place(mut l, 2 * up256(COEF * d))
     let base = place(mut l, 2 * up256(4 * d * 2))
     let norms = place(mut l, 2 * up256(d * 2))
     let head_norm = place(mut l, 2 * 128 * 2)
-    InkDraftWeights { fc, fc_norm, kv, norm, hid, pred, succ, layers: g, q, o, up, down, coef, base, norms, head_norm, layer_bytes: l }
+    InkDraftWeights { fc, fc_norm, kv, norm, hid, head, pred, succ, layers: g, q, o, up, down, coef, base, norms, head_norm, layer_bytes: l }
 }
 
 pub fn InkDraftWeights.end(w: InkDraftWeights) -> u64 { w.layers + LAYERS * w.layer_bytes }
@@ -86,38 +87,40 @@ priv fn check_drafter(dir: str) needs { std.sys.Fs } fails { GpuError } {
     }
 }
 
-/// Opens the directory of the drafter and plans its load. Every tensor of the file must be used.
-pub fn ink_open_drafter(dir: str, w: InkDraftWeights) -> InkFile needs { std.sys.Fs } fails { GpuError } {
+/// Opens the directory of the drafter and plans its load. Every tensor of the file must be used. `head` is where the model has its
+/// vocabulary matrix, of which the drafter gets a copy.
+pub fn ink_open_drafter(dir: str, w: InkDraftWeights, head: u64) -> InkFile needs { std.sys.Fs } fails { GpuError } {
     check_drafter(dir)?
     let f = file_head("$dir/model.safetensors")?
     let d = INK_D
     let p = Plan { tensors: f.tensors.clone(), steps: [], bytes: 0, count: 0 }
-    p.pack("fc.weight", "BF16", [d, 4 * d], w.fc)?
+    p.narrow("fc.weight", [d, 4 * d], w.fc)?
     p.raw("hidden_norm.weight", "BF16", [d], w.fc_norm)?
     p.raw("norm.weight", "BF16", [d], w.norm)?
-    p.pack("candidate_selector.hidden_projection.weight", "BF16", [RANK, d], w.hid)?
+    p.narrow("candidate_selector.hidden_projection.weight", [RANK, d], w.hid)?
     p.raw("candidate_selector.predecessor_codebook", "BF16", [INK_VOCAB_ROWS, RANK], w.pred)?
     p.raw("candidate_selector.successor_codebook", "BF16", [INK_VOCAB_ROWS, RANK], w.succ)?
     for l in 0u64..LAYERS {
         let at = w.layers + l * w.layer_bytes
         let n = "layers.$l"
-        p.pack("$n.self_attn.k_proj.weight", "BF16", [1024, d], w.kv + 2 * l * 1024 * d * 2)?
-        p.pack("$n.self_attn.v_proj.weight", "BF16", [1024, d], w.kv + (2 * l + 1) * 1024 * d * 2)?
-        p.pack("$n.self_attn.q_proj.weight", "BF16", [4096, d], at + w.q)?
-        p.pack("$n.self_attn.o_proj.weight", "BF16", [d, 4096], at + w.o)?
-        p.pack("$n.mlp.gate_proj.weight", "BF16", [FF, d], at + w.up)?
-        p.pack("$n.mlp.up_proj.weight", "BF16", [FF, d], at + w.up + FF * d * 2)?
-        p.pack("$n.mlp.down_proj.weight", "BF16", [d, FF], at + w.down)?
+        p.narrow("$n.self_attn.k_proj.weight", [1024, d], w.kv + 2 * l * 1024 * d)?
+        p.narrow("$n.self_attn.v_proj.weight", [1024, d], w.kv + (2 * l + 1) * 1024 * d)?
+        p.narrow("$n.self_attn.q_proj.weight", [4096, d], at + w.q)?
+        p.narrow("$n.self_attn.o_proj.weight", [d, 4096], at + w.o)?
+        p.narrow("$n.mlp.gate_proj.weight", [FF, d], at + w.up)?
+        p.narrow("$n.mlp.up_proj.weight", [FF, d], at + w.up + FF * d)?
+        p.narrow("$n.mlp.down_proj.weight", [d, FF], at + w.down)?
         p.raw("$n.self_attn.q_norm.weight", "BF16", [128], at + w.head_norm)?
         p.raw("$n.self_attn.k_norm.weight", "BF16", [128], at + w.head_norm + 256)?
         let i: u64 = 0
         for x in [("attention_conv", "input_layernorm"), ("mlp_conv", "post_attention_layernorm")] {
-            p.pack("$n.${x.0}.kernel_projection.weight", "BF16", [COEF, d], at + w.coef + i * up256(COEF * d * 2))?
+            p.narrow("$n.${x.0}.kernel_projection.weight", [COEF, d], at + w.coef + i * up256(COEF * d))?
             p.raw("$n.${x.0}.base_kernel", "BF16", [2, 2, d], at + w.base + i * up256(4 * d * 2))?
             p.raw("$n.${x.1}.weight", "BF16", [d], at + w.norms + i * up256(d * 2))?
             i += 1
         }
     }
+    p.narrow_copy(head, INK_VOCAB_ROWS, d, w.head)
     p.all_used("")?
     InkFile { path: f.path, base: f.base, plan: p }
 }

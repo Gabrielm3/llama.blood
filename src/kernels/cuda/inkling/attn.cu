@@ -6,11 +6,14 @@
 //
 // The softmax is a sum over keys in a fixed order that does not depend on who owns the keys or how many rows run:
 //   an atom is 64 keys. Its partial is {largest score m, sum l of exp(score - m), sum u of exp(score - m) * value}.
-//   a leaf is 256 keys, 4 atoms that are folded from left to right.   a row folds its leaves from left to right.
+//   a leaf is 256 keys, 4 atoms that are folded from left to right.
+//   a chunk is 1,024 keys, 4 leaves, from left to right. Only FULL layers have them.
+//   a row folds its chunks, or in an SWA layer its leaves, from left to right.
 // So a shared prefix gives the same bits as private copies, and a long prompt the same bits as single tokens.
 //
-// Decoding runs one block per leaf and 16 queries, and ik_merge folds the leaves of a row. When a step has many tokens of
-// one stream, ik_attn_run folds all leaves of 64 queries in one block, and stores no partials.
+// Decoding runs one block per leaf and 16 queries, or per chunk of the shared prefix and 64 queries, and ik_merge folds the
+// rest of a row. When a step has many tokens of one stream, ik_attn_run folds all keys of 128 queries in one block, and stores no
+// partials.
 #include "draft.cuh"
 
 namespace ik {
@@ -143,11 +146,15 @@ extern "C" __global__ void ik_pro(IK_ARGS) {
 
 namespace ik {
 
+// Scores are in units of ln 2, so that a weight is one ex2.
+constexpr float LOG2_E = 1.4426950408889634f, LN_2 = 0.6931471805599453f;
+static __device__ __forceinline__ float exp2_a(float x) { float r; asm("ex2.approx.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; }
+
 struct Partial { float m, l; };
 struct Fold { float m, old, add; }; // the largest score of both, and what the sums of each are multiplied with
 static __device__ __forceinline__ Fold fold(const Partial &p, const Partial &x) {
     const float m = fmaxf(p.m, x.m);
-    return Fold{m, p.l > 0 ? expf(p.m - m) : 0.0f, x.l > 0 ? expf(x.m - m) : 0.0f};
+    return Fold{m, p.l > 0 ? exp2_a(add(p.m, -m)) : 0.0f, x.l > 0 ? exp2_a(add(x.m, -m)) : 0.0f};
 }
 static __device__ __forceinline__ float folded(const Fold &f, float old, float x) { return fmaf(x, f.add, mul(old, f.old)); }
 
@@ -203,27 +210,39 @@ static __device__ __forceinline__ void load_bias(const Queries &qs, uint32_t key
         for (uint32_t i = 0; i < 4; i++) bias[j][i] = qs.bias[i / 2][min(qs.pos[i / 2] - (key0 + 8 * j + 2 * t + i % 2), EXTENT - 1)];
 }
 
-// The softmax over the scores x of an atom: its largest score and its sum go to p, and pack gets the weights.
-static __device__ __forceinline__ void weigh(const Queries &qs, bool full, uint32_t key0, float (*x)[4], const uint32_t (*bias)[4], Partial *p, uint32_t (*pack)[8]) {
+// The softmax over the scores x of an atom: its largest score and its sum go to p, and pack gets the weights. near: a key can be
+// after a query, or so close that it has a bias. Otherwise all queries of a FULL layer see all keys. Queries that are not ok get
+// numbers that nobody reads.
+static __device__ __forceinline__ void weigh(const Queries &qs, bool full, bool near, uint32_t key0, float (*x)[4], const uint32_t (*bias)[4], Partial *p, uint32_t (*pack)[8]) {
     const uint32_t t = threadIdx.x % 4;
+    static_assert(WINDOW == EXTENT, "an SWA layer has a bias for every key that it sees");
+    if (near || !full) {
+#pragma unroll
+        for (uint32_t j = 0; j < 8; j++)
+#pragma unroll
+            for (uint32_t i = 0; i < 4; i++) {
+                const uint32_t key = key0 + 8 * j + 2 * t + i % 2, pos = qs.pos[i / 2];
+                const bool close = pos - key < EXTENT; // false for a key after the query, where the difference wraps around
+                const float y = fmaf(x[j][i], SCORE_SCALE * LOG2_E, close ? mul(bf(bias[j][i]), LOG2_E) : 0.0f);
+                x[j][i] = close || (full && key <= pos) ? y : -FLT_MAX;
+            }
+    } else {
+#pragma unroll
+        for (uint32_t j = 0; j < 8; j++)
+#pragma unroll
+            for (uint32_t i = 0; i < 4; i++) x[j][i] = mul(x[j][i], SCORE_SCALE * LOG2_E);
+    }
 #pragma unroll
     for (uint32_t e = 0; e < 2; e++) {
         float top = -FLT_MAX, mass = 0;
 #pragma unroll
-        for (uint32_t j = 0; j < 8; j++)
-#pragma unroll
-            for (uint32_t i = 2 * e; i < 2 * e + 2; i++) {
-                const uint32_t key = key0 + 8 * j + 2 * t + i % 2, far = qs.pos[e] - key;
-                const bool ok = qs.ok[e] && key <= qs.pos[e] && (full || far < WINDOW);
-                x[j][i] = ok ? add(mul(x[j][i], SCORE_SCALE), far < EXTENT ? bf(bias[j][i]) : 0.0f) : -FLT_MAX;
-                top = fmaxf(top, x[j][i]);
-            }
+        for (uint32_t j = 0; j < 8; j++) top = fmaxf(top, fmaxf(x[j][2 * e], x[j][2 * e + 1]));
         top = fmaxf(top, __shfl_xor_sync(~0u, top, 1));
         top = fmaxf(top, __shfl_xor_sync(~0u, top, 2));
+        const float base = top == -FLT_MAX ? FLT_MAX : top; // a key that the query cannot see gets the weight 0
 #pragma unroll
         for (uint32_t j = 0; j < 8; j++) {
-            const float y0 = x[j][2 * e] == -FLT_MAX ? 0.0f : expf(x[j][2 * e] - top);
-            const float y1 = x[j][2 * e + 1] == -FLT_MAX ? 0.0f : expf(x[j][2 * e + 1] - top);
+            const float y0 = exp2_a(add(x[j][2 * e], -base)), y1 = exp2_a(add(x[j][2 * e + 1], -base));
             mass += y0 + y1;
             pack[e][j] = pack_bf(y0, y1);
         }
@@ -233,21 +252,21 @@ static __device__ __forceinline__ void weigh(const Queries &qs, bool full, uint3
     }
 }
 
-// Adds 8 dimensions of the values of keys 16j to 16j + 15 of an atom to u[0] to u[7]. y[i] has key 8 (i / 2) + 2t + i % 2.
+// Turns 8 dimensions of the values of two keys into words that have one dimension of both: the even ones go to a, the odd ones to b.
+static __device__ __forceinline__ void pair_up(uint4 &a, uint4 &b) {
+    const uint4 x = a, y = b;
+    a = make_uint4(__byte_perm(x.x, y.x, 0x5410), __byte_perm(x.y, y.y, 0x5410), __byte_perm(x.z, y.z, 0x5410), __byte_perm(x.w, y.w, 0x5410));
+    b = make_uint4(__byte_perm(x.x, y.x, 0x7632), __byte_perm(x.y, y.y, 0x7632), __byte_perm(x.z, y.z, 0x7632), __byte_perm(x.w, y.w, 0x7632));
+}
+// Adds 8 dimensions of the values of keys 16j to 16j + 15 of an atom to u[0] to u[7]. y[2k] and y[2k + 1] have keys 8k + 2t and
+// 8k + 2t + 1, after pair_up.
 static __device__ __forceinline__ void add_values(float (*u)[4], const uint4 *y, uint32_t j, const uint32_t (*pack)[8]) {
     const uint32_t aa[4] = {pack[0][2 * j], pack[1][2 * j], pack[0][2 * j + 1], pack[1][2 * j + 1]};
 #pragma unroll
-    for (uint32_t d = 0; d < 8; d += 2) {
-        uint32_t z[4];
-#pragma unroll
-        for (uint32_t i = 0; i < 4; i++) {
-            const uint4 f = y[i];
-            z[i] = d == 0 ? f.x : d == 2 ? f.y : d == 4 ? f.z : f.w;
-        }
-        const uint32_t b0[2] = {(z[0] & 0xFFFFu) | z[1] << 16, (z[2] & 0xFFFFu) | z[3] << 16};
-        const uint32_t b1[2] = {z[0] >> 16 | (z[1] & 0xFFFF0000u), z[2] >> 16 | (z[3] & 0xFFFF0000u)};
-        mma_bf16(u[d], aa, b0);
-        mma_bf16(u[d + 1], aa, b1);
+    for (uint32_t d = 0; d < 8; d++) {
+        const uint4 f = y[d % 2], g = y[2 + d % 2];
+        const uint32_t bb[2] = {d < 2 ? f.x : d < 4 ? f.y : d < 6 ? f.z : f.w, d < 2 ? g.x : d < 4 ? g.y : d < 6 ? g.z : g.w};
+        mma_bf16(u[d], aa, bb);
     }
 }
 
@@ -276,13 +295,17 @@ static __device__ __forceinline__ void atom(const Cache &cache, uint32_t key0, b
             y[j][0][i] = src[0]; y[j][1][i] = src[1];
         }
     loads_first();
-    weigh(qs, cache.full, key0, x, bias, p, pack);
+    weigh(qs, cache.full, near, key0, x, bias, p, pack);
 #pragma unroll
     for (uint32_t d = 0; d < 16; d++)
 #pragma unroll
         for (uint32_t i = 0; i < 4; i++) u[d][i] = 0;
 #pragma unroll
-    for (uint32_t j = 0; j < 4; j++) { add_values(u, y[j][0], j, pack); add_values(u + 8, y[j][1], j, pack); }
+    for (uint32_t j = 0; j < 8; j++) {
+        uint4 *z = y[j / 2][j % 2];
+        pair_up(z[0], z[1]); pair_up(z[2], z[3]);
+        add_values(u + 8 * (j % 2), z, j / 2, pack);
+    }
 }
 
 // For the kernels where W warps with 16 queries each read the same keys: the block loads an atom once, a part of it per warp,
@@ -299,19 +322,20 @@ template <uint32_t W, bool QUERIES> struct Pool {
 #pragma unroll
             for (uint32_t w = 0; w < 16; w++) q[32 * w] = make_uint2(qs.q[0][w], qs.q[1][w]);
     }
-    // Every thread loads 1 / (32 * W) of the 64 * 128 values of both kinds, in the order of the memory.
+    // Every thread loads 1 / (32 * W) of the 64 * 128 values of both kinds: 8 dimensions of a few pairs of keys.
     __device__ __forceinline__ void put_atom(const Cache &cache, uint32_t key0) const {
         uint4 x[2][32 / W];
+        const uint32_t d = threadIdx.x % 16;
+        const auto key_of = [&](uint32_t i) { return 2 * ((threadIdx.x + 32 * W * (i / 2)) / 16) + i % 2; };
 #pragma unroll
-        for (uint32_t i = 0; i < 32 / W; i++) {
-            const uint32_t m = threadIdx.x + 32 * W * i;
+        for (uint32_t i = 0; i < 32 / W; i++)
 #pragma unroll
-            for (uint32_t kv = 0; kv < 2; kv++) x[kv][i] = *(const uint4 *)(cache.at(kv, key0 + m / 16) + m % 16 * 8);
-        }
+            for (uint32_t kv = 0; kv < 2; kv++) x[kv][i] = *(const uint4 *)(cache.at(kv, key0 + key_of(i)) + d * 8);
         loads_first();
 #pragma unroll
         for (uint32_t i = 0; i < 32 / W; i++) {
-            const uint32_t m = threadIdx.x + 32 * W * i, key = m / 16, d = m % 16;
+            const uint32_t key = key_of(i);
+            if (i % 2 == 0) pair_up(x[1][i], x[1][i + 1]);
             k[key / 8 * 128 + d % 4 * 32 + key % 8 * 4 + d / 4] = x[0][i];
             v[key / 16 * 256 + d % 2 * 128 + (key % 16 / 8 * 2 + key % 2) * 32 + d / 2 * 4 + key % 8 / 2] = x[1][i];
         }
@@ -330,7 +354,7 @@ template <uint32_t W, bool QUERIES> struct Pool {
                 return i ? z.y : z.x;
             });
         }
-        weigh(qs, full, key0, x, bias, p, pack);
+        weigh(qs, full, near, key0, x, bias, p, pack);
 #pragma unroll
         for (uint32_t d = 0; d < 16; d++)
 #pragma unroll
@@ -398,7 +422,7 @@ struct Parts {
     }
 };
 
-// One leaf for the queries of a few rows. Each of the 4 warps takes an atom.
+// One leaf for up to 16 queries. Each of the 4 warps takes an atom.
 template <bool SHARED>
 static __device__ __forceinline__ void attend(uint8_t *a, const uint8_t *s, const InkGeo &geo, const Consts &c) {
     __shared__ float su[3][64][32];
@@ -406,9 +430,12 @@ static __device__ __forceinline__ void attend(uint8_t *a, const uint8_t *s, cons
     const Visit v(c.chunk & 0xFFFFu);
     const InkRow *rows = rows_of(s);
     const uint32_t h = blockIdx.x % HK, n = ((const InkStep *)s)->n_rows;
-    const uint32_t j0 = SHARED ? 16 * blockIdx.y : 3 * blockIdx.y, j_end = SHARED ? min(j0 + 16, 3 * n) : min(j0 + 3, 3 * n);
+    const uint32_t i = blockIdx.y, groups = ((const InkStep *)s)->groups;
+    if (!SHARED && i >= groups) return;
+    const uint32_t j0 = SHARED ? 16 * i : 3 * rows[i].group, row0 = j0 / 3;
+    const uint32_t j_end = SHARED ? min(j0 + 16, 3 * n) : 3 * (i + 1 < groups ? rows[i + 1].group : n);
     if (j0 >= j_end) return;
-    const uint32_t row0 = j0 / 3, split = rows[row0].prefix_len / LEAF;
+    const uint32_t split = rows[row0].prefix_len / LEAF;
     const Range r = range_of(rows, row0, (j_end + 2) / 3, v.full);
     // Shared leaves end at the last whole leaf of the prefix.
     const uint32_t leaf = (SHARED ? r.from : max(r.from, split)) + blockIdx.x / HK;
@@ -448,7 +475,7 @@ static __device__ __forceinline__ void attend(uint8_t *a, const uint8_t *s, cons
 struct Finish {
     float inv, open;
     __device__ __forceinline__ Finish(const Partial &p, uint32_t sink) {
-        open = sigmoid_a(add(add(p.m, logf(p.l)), -bf(sink)));
+        open = sigmoid_a(add(add(mul(p.m, LN_2), logf(p.l)), -bf(sink)));
         inv = __fdiv_rn(1.0f, p.l);
     }
     __device__ __forceinline__ float operator()(float x, float gate) const { return mul(mul(mul(x, inv), sigmoid_a(gate)), open); }
@@ -461,41 +488,48 @@ extern "C" __global__ void ik_attn_shared(IK_ARGS) {
     const ik::Timed timed(s, c);
     ik::attend<true>(a, s, geo, c);
 }
-// The leaves after those, for one row. grid (8 * leaves, rows); block 128
+// The leaves after those, for a group of rows. grid (8 * leaves, groups); block 128
 extern "C" __global__ void ik_attn_own(IK_ARGS) {
     const ik::Timed timed(s, c);
     ik::attend<false>(a, s, geo, c);
 }
 
-// Leaves of the shared prefix for 64 queries, 16 per warp. grid (8 * leaves, queries / 64); block 128, and 48 KB of shared memory
+// Chunks of the shared prefix, or leaves in an SWA layer, for 64 queries, 16 per warp. Blocks that read the same keys follow each
+// other, so that the keys come from memory once. grid (queries / 64, 8 * chunks or leaves); block 128, and 48 KB of shared memory
 extern "C" __global__ __launch_bounds__(128) void ik_attn_wide(IK_ARGS) {
     using namespace ik;
     const Timed timed(s, c);
     const Visit v(c.chunk & 0xFFFFu);
     const InkRow *rows = rows_of(s);
-    const uint32_t h = blockIdx.x % HK, n = ((const InkStep *)s)->n_rows, b0 = 64 * blockIdx.y, j_end = min(b0 + 64, 3 * n);
+    const uint32_t h = blockIdx.y % HK, n = ((const InkStep *)s)->n_rows, b0 = 64 * blockIdx.x, j_end = min(b0 + 64, 3 * n);
     if (b0 >= j_end) return;
     const Range r = range_of(rows, b0 / 3, (j_end + 2) / 3, v.full);
-    const uint32_t leaf = r.from + blockIdx.x / HK, j0 = b0 + threadIdx.x / 32 * 16;
-    if (leaf >= rows[0].prefix_len / LEAF) return;
+    const uint32_t each = v.full ? CHUNK_LEAVES : 1, leaf0 = r.from + blockIdx.y / HK * each, j0 = b0 + threadIdx.x / 32 * 16;
+    const uint32_t end = min(leaf0 + each, rows[0].prefix_len / LEAF);
+    if (leaf0 >= end) return;
     const Cache cache(geo, a, v, h, PREFIX, rows[0].prefix_len);
     const Pool<4, true> block;
     Queries qs;
     qs.open(a, rows, h, j0, j_end);
     qs.load(a, h, j0);
     block.open(qs);
-    Partial p[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}};
-    float u[16][4] = {};
-    for (uint32_t key0 = leaf * LEAF; key0 < (leaf + 1) * LEAF; key0 += ATOM) {
-        Partial px[2];
-        float x[16][4];
-        block.put_atom(cache, key0);
-        __syncthreads();
-        block.atom(v.full, key0, r.lo < key0 + ATOM - 1 + EXTENT, qs, px, x);
-        fold_in(p, u, px, x);
-        __syncthreads();
+    Partial all[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}};
+    float sum[16][4] = {};
+    for (uint32_t leaf = leaf0; leaf < end; leaf++) {
+        Partial p[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}};
+        float u[16][4] = {};
+        for (uint32_t key0 = leaf * LEAF; key0 < (leaf + 1) * LEAF; key0 += ATOM) {
+            Partial px[2];
+            float x[16][4];
+            block.put_atom(cache, key0);
+            __syncthreads();
+            block.atom(v.full, key0, r.lo < key0 + ATOM - 1 + EXTENT, qs, px, x);
+            fold_in(p, u, px, x);
+            __syncthreads();
+        }
+        fold_in(all, sum, p, u);
     }
-    Parts(geo, a, v.full).store(qs, h, j0, leaf, p, u);
+    Parts(geo, a, v.full).store(qs, h, j0, leaf0, all, sum);
 }
 
 // All keys of 128 queries of one stream, whose rows follow each other in order of position, and the attention output.
@@ -511,11 +545,14 @@ extern "C" __global__ __launch_bounds__(256) void ik_attn_run(IK_ARGS) {
     const uint32_t lo = rows[b0 / 3].pos, hi = rows[(j_end - 1) / 3].pos;
     const Cache cache(geo, a, v, h, rows[0].agent, rows[0].prefix_len);
     const Pool<8, false> block;
-    float *su = (float *)block.rest + warp * 2048 + lane; // [64][lane], the sums over finished leaves
+    float *su = (float *)block.rest + warp * 2048 + lane; // [64][lane], the sums over the leaves of a chunk, or over all in an SWA layer
+    // The sums over the chunks before it: [block][warp][16][lane]. The attention may use the scratch of the message controllers.
+    float4 *chunks = (float4 *)(a + A_GF) + ((uint64_t)blockIdx.y * HK + h) * 4096 + warp * 512 + lane;
+    static_assert((RC * 3 + 127) / 128 * HK * 65536ull <= 4 * Scratch<D * 8>::bytes, "the sums over chunks");
     Queries qs;
     qs.open(a, rows, h, j0, j_end);
     qs.load(a, h, j0);
-    Partial all[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}};
+    Partial all[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}}, row[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}};
 #pragma unroll
     for (uint32_t d = 0; d < 64; d++) su[32 * d] = 0;
     for (uint32_t leaf = first_leaf(v.full, lo); leaf <= hi / LEAF; leaf++) {
@@ -539,6 +576,22 @@ extern "C" __global__ __launch_bounds__(256) void ik_attn_run(IK_ARGS) {
 #pragma unroll
                 for (uint32_t i = 2 * e; i < 2 * e + 2; i++) su[32 * (4 * d + i)] = folded(f, su[32 * (4 * d + i)], u[d][i]);
         }
+        const bool last = leaf == hi / LEAF;
+        if (!v.full || (leaf % CHUNK_LEAVES != CHUNK_LEAVES - 1 && !last)) continue;
+        // The end of a chunk. After the last one the sums stay in shared memory.
+        const Fold f[2] = {fold(row[0], all[0]), fold(row[1], all[1])};
+#pragma unroll
+        for (uint32_t e = 0; e < 2; e++) {
+            row[e] = Partial{f[e].m, folded(f[e], row[e].l, all[e].l)};
+            all[e] = last ? row[e] : Partial{-FLT_MAX, 0};
+        }
+#pragma unroll
+        for (uint32_t d = 0; d < 16; d++) {
+            const float4 old = leaf < CHUNK_LEAVES ? make_float4(0, 0, 0, 0) : chunks[32 * d];
+            const float4 y = make_float4(folded(f[0], old.x, su[128 * d]), folded(f[0], old.y, su[128 * d + 32]), folded(f[1], old.z, su[128 * d + 64]), folded(f[1], old.w, su[128 * d + 96]));
+            if (!last) chunks[32 * d] = y;
+            su[128 * d] = last ? y.x : 0.0f; su[128 * d + 32] = last ? y.y : 0.0f; su[128 * d + 64] = last ? y.z : 0.0f; su[128 * d + 96] = last ? y.w : 0.0f;
+        }
     }
 #pragma unroll
     for (uint32_t e = 0; e < 2; e++) {
@@ -558,27 +611,33 @@ extern "C" __global__ __launch_bounds__(256) void ik_attn_run(IK_ARGS) {
     }
 }
 
-// Folds the leaves of a row and applies the gate and the sink. grid (8, rows); block 96: a warp per query head
+// Folds the partials of a row and applies the gate and the sink. With `wide` in the step, those of the shared prefix in a FULL layer
+// are chunks, each at the place of its first leaf. The last of them can be the start of a chunk that the row's own leaves go on
+// with. grid (8, rows); block 96: a warp per query head
 extern "C" __global__ void ik_merge(IK_ARGS) {
     using namespace ik;
     const Timed timed(s, c);
     const Visit v(c.chunk & 0xFFFFu);
     const uint32_t row = blockIdx.y, lane = threadIdx.x % 32, qh = 3 * blockIdx.x + threadIdx.x / 32;
     const bf16 *proj = (const bf16 *)(a + A_PROJ) + (uint64_t)row * P_ALL;
-    const uint32_t n_rows = ((const InkStep *)s)->n_rows, pos = rows_of(s)[row].pos;
+    const InkStep *st = (const InkStep *)s;
+    const uint32_t n_rows = st->n_rows, wide = st->flags, pos = rows_of(s)[row].pos, split = st->prefix_len / LEAF;
     const uint2 gate = *(const uint2 *)(proj + P_GATE + qh * HD + 4 * lane);
     const uint32_t sink = proj[P_SINK + qh];
     loads_first();
     if (row >= n_rows) return;
     const Parts parts(geo, a, v.full);
-    Partial all = {-FLT_MAX, 0};
-    float y[4] = {};
-    for (uint32_t i0 = first_leaf(v.full, pos), end = pos / LEAF + 1; i0 < end; i0 += 8) {
+    Partial all = {-FLT_MAX, 0}, part = {-FLT_MAX, 0}; // of the row, and of the chunk that is not finished
+    float y[4] = {}, z[4] = {};
+    // Partial i is chunk i of the prefix, and those after these are leaves.
+    const uint32_t chunks = v.full && wide ? (split + CHUNK_LEAVES - 1) / CHUNK_LEAVES : 0, skip = chunks ? split - chunks : 0;
+    const auto leaf_of = [&](uint32_t i) { return i < chunks ? i * CHUNK_LEAVES : i + skip; };
+    for (uint32_t i0 = first_leaf(v.full, pos), end = pos / LEAF + 1 - skip; i0 < end; i0 += 8) {
         float2 p[8];
         float4 x[8];
 #pragma unroll
         for (uint32_t i = 0; i < 8; i++) {
-            const uint64_t at = parts.at(row, min(i0 + i, end - 1), qh);
+            const uint64_t at = parts.at(row, leaf_of(min(i0 + i, end - 1)), qh);
             p[i] = *(const float2 *)(parts.pm + at);
             x[i] = ((const float4 *)parts.pu)[at * 32 + lane];
         }
@@ -586,10 +645,24 @@ extern "C" __global__ void ik_merge(IK_ARGS) {
 #pragma unroll
         for (uint32_t i = 0; i < 8; i++) {
             if (i0 + i >= end) break;
-            const Fold f = fold(all, Partial{p[i].x, p[i].y});
-            all = Partial{f.m, folded(f, all.l, p[i].y)};
-            y[0] = folded(f, y[0], x[i].x); y[1] = folded(f, y[1], x[i].y); y[2] = folded(f, y[2], x[i].z); y[3] = folded(f, y[3], x[i].w);
+            const float t[4] = {x[i].x, x[i].y, x[i].z, x[i].w};
+            const Fold f = fold(part, Partial{p[i].x, p[i].y});
+            part = Partial{f.m, folded(f, part.l, p[i].y)};
+#pragma unroll
+            for (uint32_t k = 0; k < 4; k++) z[k] = folded(f, z[k], t[k]);
+            const uint32_t next = i0 + i + 1 < chunks ? (i0 + i + 1) * CHUNK_LEAVES : i0 + i < chunks ? split : leaf_of(i0 + i) + 1; // the leaf after it
+            if (!v.full || (next % CHUNK_LEAVES && i0 + i + 1 < end)) continue;
+            const Fold g = fold(all, part);
+            all = Partial{g.m, folded(g, all.l, part.l)};
+#pragma unroll
+            for (uint32_t k = 0; k < 4; k++) { y[k] = folded(g, y[k], z[k]); z[k] = 0; }
+            part = Partial{-FLT_MAX, 0};
         }
+    }
+    if (!v.full) {
+        all = part;
+#pragma unroll
+        for (uint32_t k = 0; k < 4; k++) y[k] = z[k];
     }
     const Finish out(all, sink);
     *(uint2 *)((bf16 *)(a + A_ATT) + ((uint64_t)row * HQ + qh) * HD + 4 * lane) =
@@ -652,14 +725,15 @@ extern "C" __global__ __launch_bounds__(256) void ik_d_attn(IK_ARGS) {
             for (uint32_t j = 0; j < 8; j++)
 #pragma unroll
                 for (uint32_t i = 2 * e; i < 2 * e + 2; i++) {
-                    x[j][i] = back(key0 + 8 * j + 2 * t + i % 2) <= reach ? x[j][i] * SCORE_SCALE : -FLT_MAX;
+                    x[j][i] = back(key0 + 8 * j + 2 * t + i % 2) <= reach ? mul(x[j][i], SCORE_SCALE * LOG2_E) : -FLT_MAX;
                     top = fmaxf(top, x[j][i]);
                 }
             top = fmaxf(top, __shfl_xor_sync(~0u, top, 1));
             top = fmaxf(top, __shfl_xor_sync(~0u, top, 2));
+            const float base = top == -FLT_MAX ? FLT_MAX : top;
 #pragma unroll
             for (uint32_t j = 0; j < 8; j++) {
-                const float y0 = x[j][2 * e] == -FLT_MAX ? 0.0f : expf(x[j][2 * e] - top), y1 = x[j][2 * e + 1] == -FLT_MAX ? 0.0f : expf(x[j][2 * e + 1] - top);
+                const float y0 = exp2_a(add(x[j][2 * e], -base)), y1 = exp2_a(add(x[j][2 * e + 1], -base));
                 mass += y0 + y1;
                 pack[e][j] = pack_bf(y0, y1);
             }
@@ -668,7 +742,11 @@ extern "C" __global__ __launch_bounds__(256) void ik_d_attn(IK_ARGS) {
             px[e] = Partial{top, mass};
         }
 #pragma unroll
-        for (uint32_t j = 0; j < 4; j++) { add_values(v, y[j][0], j, pack); add_values(v + 8, y[j][1], j, pack); }
+        for (uint32_t j = 0; j < 8; j++) {
+            uint4 *z = y[j / 2][j % 2];
+            pair_up(z[0], z[1]); pair_up(z[2], z[3]);
+            add_values(v + 8 * (j % 2), z, j / 2, pack);
+        }
         fold_in(p, u, px, v);
     }
     // 8 parts become 4, and those 1.

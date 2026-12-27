@@ -20,10 +20,13 @@ typedef uint16_t bf16; // the bits of a bfloat16
 
 struct InkStep {
     uint32_t version, n_rows, n_agents, row_capacity;
-    uint32_t phase, flags, prefix_len, ring_from; // ring_from: the first position that the drafter's ring of the prefix has
-    uint64_t rows_off, agents_off, output_off, reserved;
+    // flags: whether FULL layers have chunks of the prefix (ik_attn_wide). ring_from: the first position that the drafter's ring of the prefix has.
+    uint32_t phase, flags, prefix_len, ring_from;
+    uint64_t rows_off, agents_off, output_off;
+    uint32_t groups, reserved; // groups: see InkRow
 };
-struct InkRow { uint32_t agent, pos, prefix_len, tail_before, token, parent, depth, flags; };
+// group: field i of the first `groups` rows is the first row of group i. A group is up to 5 rows of one agent that follow each other.
+struct InkRow { uint32_t agent, pos, prefix_len, tail_before, token, group, depth, flags; };
 // How an agent draws tokens: argmax of logit * inv_t + the noise of `key` (see gumbel). With inv_t 0 the best token.
 struct InkAgent { uint64_t key; float inv_t; uint32_t filters; }; // filters: the host draws from the tokens of ik_top
 // Where the caches and the attention partials start in the arena, and how many positions a cache has per stream. It is
@@ -35,16 +38,16 @@ struct InkGeo {
     uint32_t leaves; // partials per row
 };
 // One matrix to pack: `rows` rows of `row_bytes` bytes at `raw` in the arena, and its packed form at
-// `packed` in the weights. kind 0 is BF16, kind 1 is expert codes.
+// `packed` in the weights. kind 0 is BF16, kind 1 is expert codes, and kinds 2 and 3 are narrow (load.cu).
 struct InkPack { uint64_t raw, packed; uint32_t rows, row_bytes, kind, pad; };
 // A copy between the prefix caches and a snapshot file of 16 * units bytes (load.cu). The kernel adds up the digests.
-struct InkSnap { uint64_t units, digest[2]; uint32_t n, op; };
+struct InkSnap { uint64_t units, digest[2]; uint32_t n, op; uint64_t first; };
 // The two best tokens of a row, the token that its agent draws, and the logits of all three and of the token in the next row
 // of the same agent. While ik_argmax runs, pick_z is the score that the draw is picked by. sum is that of exp((logit - top) * inv_t)
 // over all tokens for an agent that draws, or that of exp(logit - 30) from ik_top for one with filters.
 struct InkOut { uint32_t id, id2; float top, top2; uint32_t pick; float pick_z, next_z, sum; };
 static_assert(sizeof(InkStep) == 64 && offsetof(InkStep, rows_off) == 32, "InkStep");
-static_assert(sizeof(InkRow) == 32 && offsetof(InkRow, parent) == 20, "InkRow");
+static_assert(sizeof(InkRow) == 32 && offsetof(InkRow, group) == 20, "InkRow");
 static_assert(sizeof(InkAgent) == 16 && sizeof(InkGeo) == 104 && sizeof(InkPack) == 32 && sizeof(InkOut) == 32, "InkGeo");
 
 enum { PHASE_DECODE = 0, PHASE_FILL = 1, PHASE_LAST = 2, PHASE_DRAFT = 3 }; // which rows need logits: all, none, the last. 3: a step of the drafter
@@ -55,8 +58,9 @@ enum : uint32_t { KEEP = 1, KEEP_LATER = 2 };
 constexpr uint32_t D = 2304, HQ = 24, HK = 8, HD = 128, DREL = 16, EXTENT = 1024, WINDOW = 1024;
 constexpr uint32_t EXPERTS = 128, TOPK = 8, NE = 1152, RANK = 64, VOCAB = 200058, VOCAB_ROWS = 201024;
 constexpr uint32_t RC = 2048;                // rows the scratch holds
-constexpr uint32_t RL = 128;                 // rows that can have logits, and rows that can have attention partials
+constexpr uint32_t RL = 512;                 // rows that can have logits, and rows that can have attention partials
 constexpr uint32_t ATOM = 64, LEAF = 256;    // keys per step of the attention, and per partial
+constexpr uint32_t CHUNK_LEAVES = 4;         // leaves per chunk of a FULL layer
 constexpr uint32_t CONV_WIDTH = 1024 + 1024 + D + D;  // K, V, attention output, MLP output
 constexpr uint32_t STREAM_K = 0, STREAM_V = 1024, STREAM_ATTN = 2048, STREAM_MLP = 2048 + D;
 
@@ -177,7 +181,7 @@ static __device__ __forceinline__ float bf(uint32_t bits) { return __uint_as_flo
 static __device__ __forceinline__ float bf_hi(uint32_t bits) { return __uint_as_float(bits & 0xFFFF0000u); }
 static __device__ __forceinline__ uint32_t to_bf(float x) { return __bfloat16_as_ushort(__float2bfloat16(x)); } // nearest, ties to even
 static __device__ __forceinline__ float round_bf(float x) { return bf(to_bf(x)); }
-static __device__ __forceinline__ uint32_t pack_bf(float lo, float hi) { return to_bf(lo) | to_bf(hi) << 16; }
+static __device__ __forceinline__ uint32_t pack_bf(float lo, float hi) { uint32_t r; asm("cvt.rn.bf16x2.f32 %0, %1, %2;" : "=r"(r) : "f"(hi), "f"(lo)); return r; } // the same rounding
 // Products and sums that the compiler may not fuse.
 static __device__ __forceinline__ float mul(float a, float b) { return __fmul_rn(a, b); }
 static __device__ __forceinline__ float add(float a, float b) { return __fadd_rn(a, b); }
@@ -387,7 +391,7 @@ static __device__ __forceinline__ const InkRow *rows_of(const uint8_t *s) { retu
 
 // With IK_TIMES, a kernel records when its first block starts and its last one ends, in nanoseconds of the GPU clock.
 // Record 48 * kernel + visit (or layer of the drafter) at S_TIMES of the step buffer has the complement of the start, and the end.
-constexpr uint64_t S_TIMES = S_OUT + 8192;
+constexpr uint64_t S_TIMES = S_OUT + 32768;
 struct Timed {
 #ifdef IK_TIMES
     // Both are kernel arguments, so they take no registers while the kernel runs.

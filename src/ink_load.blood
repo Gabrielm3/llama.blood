@@ -5,7 +5,8 @@ namespace bcpp
 /// One tensor of the file. `off` and `len` are in bytes from the start of the data.
 priv struct StTensor { dtype: str, shape: Vec<u64>, off: u64, len: u64, used: bool }
 
-/// One copy from the file to the weights. With `rows` above 0 the bytes are a matrix that `ik_pack` reorders.
+/// One copy from the file to the weights. With `rows` above 0 the bytes are a matrix that `ik_pack` reorders. With kind 3 `src` is
+/// a packed matrix in the weights, of which `ik_pack` makes a narrow copy.
 @derive(Copy)
 priv struct LoadStep { src: u64, len: u64, dst: u64, rows: u64, kind: u32 }
 
@@ -126,6 +127,15 @@ pub fn Plan.pack(mut p: Plan, name: str, dtype: str, shape: [u64], dst: u64) fai
     let len = rows * shape[shape.len() - 1] * dtype_bytes(dtype)
     p.steps.push(LoadStep { src, len, dst, rows, kind: if dtype == "BF16" { 0 } else { 1 } })
 }
+
+/// The same for a BF16 matrix that gets 8 bits per weight.
+pub fn Plan.narrow(mut p: Plan, name: str, shape: [u64; 2], dst: u64) fails { GpuError } {
+    let src = p.take(name, "BF16", shape)?
+    p.steps.push(LoadStep { src, len: shape[0] * shape[1] * 2, dst, rows: shape[0], kind: 2 })
+}
+
+/// The same for a copy of the packed matrix at `src` in the weights.
+pub fn Plan.narrow_copy(mut p: Plan, src: u64, rows: u64, width: u64, dst: u64) { p.steps.push(LoadStep { src, len: rows * width * 2, dst, rows, kind: 3 }) }
 
 /// Fails when the file has a tensor that the plan does not use. Those that start with `skip` do not count.
 pub fn Plan.all_used(p: Plan, skip: str) fails { GpuError } {
@@ -302,7 +312,7 @@ pub fn InkModel.open(g: Gpu, dir: str, drafter: str, check: bool) -> InkModel ne
     let s = InkScratch.new()
     let d = InkDraftWeights.new(w.layer(INK_LAYERS))
     let files: Vec<InkFile> = [open_file(dir)?]
-    if drafter != "" { files.push(ink_open_drafter(drafter, d)?) }
+    if drafter != "" { files.push(ink_open_drafter(drafter, d, w.head)?) }
     let none: Buf = g.buffer(65536)?
     let step = g.buffer(65536)?
     layout_check(g, w, s, d, none, step)?
@@ -318,15 +328,16 @@ pub fn InkModel.open(g: Gpu, dir: str, drafter: str, check: bool) -> InkModel ne
                 weights.upload(x.dst, f.path, f.base + x.src, x.len)?
                 continue
             }
-            if x.len > STAGE_BYTES { fail bad("a matrix does not fit in the staging memory") }
-            if used + x.len > STAGE_BYTES || held.len() == 512 {
+            let staged = if x.kind == 3 { 0u64 } else { x.len }
+            if staged > STAGE_BYTES { fail bad("a matrix does not fit in the staging memory") }
+            if used + staged > STAGE_BYTES || held.len() == 512 {
                 pack_all(g, held, weights, stage, step, pack, verify, check)?
                 held.clear()
                 used = 0
             }
-            stage.upload(used, f.path, f.base + x.src, x.len)?
+            if staged > 0 { stage.upload(used, f.path, f.base + x.src, staged)? }
             held.push(x)
-            used = up256(used + x.len)
+            used = up256(used + staged)
         }
     }
     pack_all(g, held, weights, stage, step, pack, verify, check)?
@@ -349,11 +360,11 @@ priv fn pack_all(g: Gpu, held: [LoadStep], weights: Buf, stage: Buf, step: Buf, 
     let b = std.bytes.Bytes.new()
     let at: u64 = 0
     for x in held {
-        b.push_u64_le(at)
+        b.push_u64_le(if x.kind == 3 { x.src } else { at })
         b.push_u64_le(x.dst)
         for v in [x.rows.to_u32(), (x.len / x.rows).to_u32(), x.kind, 0u32] { b.push_u32_le(v) }
         for _i in 0u64..12 { b.push_u64_le(0) }
-        at = up256(at + x.len)
+        if x.kind != 3 { at = up256(at + x.len) }
     }
     step.write(0, b)?
     for pass in 0u32..(if check { 2u32 } else { 1u32 }) {

@@ -8,7 +8,7 @@
   modal run bench/modal_inkling.py::sh --cmd CMD  any command on the source tree, no GPU
   modal run bench/modal_inkling.py::reference --stages probe,oracle,baseline     the vLLM image, on the GPU
   modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,replay,text,llama,vram     our build and llama.cpp, on the GPU
-                                                Also matrix and crowd (speculation, 1 to 32 agents), agents:MODE and agents32:MODE (over HTTP),
+                                                Also matrix, crowd32, and crowd64 (speculation, 1 to 64 agents), agents:MODE, agents32:MODE, and agents64:MODE (over HTTP),
                                                 replies:MODE and niah:MODE (quality), with a MODE of SPEC
   modal run bench/modal_inkling.py::questions --cmd prompts   the prompts of the quality checks. --cmd ze:vllm_plain scores replies. No GPU
   modal run bench/modal_inkling.py::build_h100                                   the same for the H100, no GPU. ours, reference, and check take --h100
@@ -42,8 +42,8 @@ USD_PER_S = 0.00103
 H100_USD_PER_S = 0.00129
 MODEL = "/vol/models/Inkling-2-Mini"
 DRAFTER = "/vol/models/Inkling-2-Mini-DFlash2"
-WITH_DRAFTER = ("matrix", "sweep", "crowd", "rollback", "taps", "draft", "spec", "spec_drawn", "headline", "headline_times")
-LIMIT = {"matrix": 300, "crowd": 150, "rollback": 90, "spec": 150, "spec_drawn": 120, "headline": 150, "headline_times": 60, "times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
+WITH_DRAFTER = ("matrix", "sweep", "crowd32", "crowd64", "rollback", "taps", "draft", "spec", "spec_drawn", "headline", "headline_times")
+LIMIT = {"matrix": 300, "crowd32": 150, "crowd64": 200, "rollback": 90, "spec": 150, "spec_drawn": 120, "headline": 150, "headline_times": 60, "times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
 HTTP = "mkdir -p /tmp/http && cp /results/bin/*.py /tmp/http/ && timeout {} python3 /tmp/http/ink_http.py {} {}/{}.json m {}"
 SPEC = {"plain": "", "ze": "--spec dflash2", "mze": "--spec dflash2 --ze-mode mze", "sb": "--spec dflash2 --ze-mode sb", "sb60": "--spec dflash2 --ze-mode sb:0.6"}
 # vLLM with room for 16 agents on a prompt of 32K: alone, with the drafter of the checkpoint as in the recipe of vLLM, with fewer
@@ -267,8 +267,10 @@ def compare(script: str, modes: list[str], out: str):
             run(f"python3 -I /tmp/ink_check.py times {out} {m[6:].replace(':', ' ')}")
             continue
         args = {"trace": f"/results/oracle {out}", "teacher": f"/results/oracle {out} {MODEL} /results/cases.json", "greedy": f"/results/oracle {out}",
-                "sublayers": f"/results/oracle {out} sublayers", "rest": f"/results/oracle {out} rest", "inject": "/results/oracle /results/inject"}
-        run(f"python3 -I /tmp/ink_check.py {'trace' if m in ('sublayers', 'rest') else m} {args.get(m, out)}")
+                "sublayers": f"/results/oracle {out} sublayers", "rest": f"/results/oracle {out} rest", "inject": "/results/oracle /results/inject",
+                "spec": f"{out} /results/jobs", "spec_drawn": f"{out} /results/jobs spec_drawn", "crowd32": f"{out} crowd32", "crowd64": f"{out} crowd64"}
+        what = {"sublayers": "trace", "rest": "trace", "spec_drawn": "spec", "crowd32": "matrix", "crowd64": "matrix"}.get(m, m)
+        run(f"python3 -I /tmp/ink_check.py {what} {args.get(m, out)}")
     results.commit()
 
 
@@ -374,7 +376,7 @@ def work(stages: list[str], tag: str, usd_per_s: float) -> float:
                 run(jobs.format(MODEL, "snap_damaged", "snap_damaged"), 0, "wrong digest")
             elif s == "server":
                 run(f"mkdir -p /tmp/http && cp /results/bin/*.py /tmp/http/ && timeout 150 python3 /tmp/http/ink_http.py check /tmp/llama-blood-server {MODEL} {out}/server.json", 0, "server: PASS")
-            elif kind in ("agents", "agents32"):
+            elif kind in ("agents", "agents32", "agents64"):
                 # 16 coding agents on one repository with 512 new tokens each: cold, 3 times warm for each temperature, and after a restart.
                 # At temperature 0, the other modes are ze.
                 run("rm -rf /tmp/kv && " + HTTP.format(200, "agents", out, f"{kind}_{name}", f"/results/headline/repo_32k.txt {kind[6:] or 16} {'0,1' if name in ('plain', 'ze') else 1} 3 1 {server} --ctx 40000 --tail 2048 --agents {kind[6:] or 16}"))

@@ -145,18 +145,25 @@ test "a round checks sure guesses, and doubtful ones only when they are cheap" {
     assert p.choose([unsure.clone()], [7u64]) == [0u64]
     let both = p.choose([sure.clone(), unsure.clone()], [7u64, 7])
     assert both[0] == 7 && both[1] <= 1
-    // Guesses that keep failing at a place count for less there.
-    for _i in 0u64..400 { for k in 0u64..7 { p.saw_guess(k, 0.99, false) } }
+    // The drafter can be too sure, or not sure enough.
+    for _i in 0u64..400 { p.saw_guess(0.99, false) }
     assert p.choose([sure.clone()], [7u64]) == [0u64]
+    for _i in 0u64..400 { p.saw_guess(0.1, true) }
+    assert p.choose([unsure.clone()], [7u64])[0] > 0
 }
 
 test "the time of a step is learned, and lies between that of its neighbors" {
     let p = InkPace.new(0)
-    assert p.step_ms(1) == 5.5 && p.step_ms(16) == 15.0 && p.step_ms(128) == 31.0
+    assert p.step_ms(1) == 5.2 && p.step_ms(16) == 14.5 && p.step_ms(128) == 25.5 && p.step_ms(512) == 43.0
     assert p.step_ms(24) > p.step_ms(16) && p.step_ms(24) < p.step_ms(32)
     for _i in 0u64..60 { p.saw_step(16, 20.0) }
     assert std.num.max(p.step_ms(16) - 20.0, 20.0 - p.step_ms(16)) < 0.1
-    assert p.step_ms(1) == 5.5
+    // A slower step says something about the others too, but less.
+    assert p.step_ms(1) > 5.2 && p.step_ms(1) / 5.2 < p.step_ms(16) / 14.5
+    // Another prefix keeps that.
+    let before = p.step_ms(1)
+    p.turn(32768)
+    assert p.step_ms(1) > before && p.step_ms(1) < before * 1.25
 }
 
 test "filters keep the tokens that the sampler of the other models keeps" {

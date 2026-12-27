@@ -19,7 +19,7 @@
 namespace bcpp
 
 /// Change it when the kernels compute other keys or values, or when the file format changes. Every old file then stops matching.
-pub const INK_SNAP_VERSION: u32 = 1
+pub const INK_SNAP_VERSION: u32 = 2
 /// Most bytes of files in a directory, unless the user says otherwise, and the disk space that a save leaves free.
 pub const INK_SNAP_LIMIT: u64 = 20_000_000_000
 pub const INK_SNAP_RESERVE: u64 = 10_000_000_000
@@ -28,6 +28,8 @@ pub const INK_SNAP_LEAST: u64 = 512
 priv const DATA_AT: u64 = 4096
 priv const HEAD_BYTES: u64 = 104
 priv const COPY_BYTES: u64 = 67_108_864
+/// The data goes through GPU memory of this size, piece by piece.
+priv const PIECE_BYTES: u64 = 268_435_456
 priv const DIR_MODE: u32 = 448
 priv const FILE_MODE: u32 = 384
 
@@ -39,15 +41,16 @@ pub fn ink_snap_bytes(n: u64, drafter: bool) -> u64 {
     256 * 16 * (8 * n + 40 * std.num.min(n, 1024)) + 13312 * INK_VISITS * std.num.min(n, 3) + (if drafter { INK_DRAFT_RING / 2048 * std.num.min(n, 2048) } else { 0 })
 }
 
-/// Copies the state of the first `n` prefix tokens between the caches and `stage`, or only reads `bytes` of `stage`. Returns the
-/// digests of the data.
-priv fn snap_copy(g: Gpu, arena: Buf, geo: [u32], step: Buf, stage: Buf, n: u64, bytes: u64, op: SnapOp) -> [u64; 2] needs { GpuSys } fails { GpuError } {
+/// Copies `bytes` from byte `first` on of the state of the first `n` prefix tokens between the caches and `stage`, or only reads
+/// `bytes` of `stage`. Returns the digests of the data. Those of all pieces add up to the digests of the whole.
+priv fn snap_copy(g: Gpu, pipe: Pipe, arena: Buf, geo: [u32], step: Buf, stage: Buf, n: u64, first: u64, bytes: u64, op: SnapOp) -> [u64; 2] needs { GpuSys } fails { GpuError } {
     let b = std.bytes.Bytes.new()
     for x in [bytes / 16, 0u64, 0u64] { b.push_u64_le(x) }
     for x in [n.to_u32(), match op { .Save => 0u32, .Load => 1u32, .Digest => 2u32 }] { b.push_u32_le(x) }
+    b.push_u64_le(first / 16)
     step.write(0, b)?
     let e = g.begin()?
-    e.pipe(g.pipeline("ik_snap", [0, 0, 0, 0, 0])?)?
+    e.pipe(pipe)?
     e.buf(0, stage, 0)?
     e.buf(1, arena, 0)?
     e.buf(2, step, 0)?
@@ -104,18 +107,21 @@ pub struct InkSnaps {
     reserve: u64
     id: [u8; 32]
     files: Vec<SnapFile>
+    /// The kernel that copies.
+    pipe: Pipe
 }
 
 /// Opens the snapshots of model `m` in `dir`, and makes the directory when it is missing.
 pub fn InkSnaps.open(m: InkModel, dir: str, limit: u64, reserve: u64) -> InkSnaps needs { GpuSys, std.sys.Fs } fails { GpuError } {
-    if dir == "" { return InkSnaps { dir: "", limit: 0, reserve: 0, id: [0u8; 32], files: [] } }
+    let pipe = m.g.pipeline("ik_snap", [0, 0, 0, 0, 0])?
+    if dir == "" { return InkSnaps { dir: "", limit: 0, reserve: 0, id: [0u8; 32], files: [], pipe } }
     let step = m.g.buffer(256)?
     defer { step.release() }
-    let d = snap_copy(m.g, m.weights, [0u32; 26], step, m.weights, 0, m.weight_bytes(), .Digest)?
+    let d = snap_copy(m.g, pipe, m.weights, [0u32; 26], step, m.weights, 0, 0, m.weight_bytes(), .Digest)?
     let b: Vec<u8> = std.bytes.of_str("INK snapshot")
     b.push_u32_le(INK_SNAP_VERSION)
     for x in d { b.push_u64_le(x) }
-    let st = InkSnaps { dir: dir.clone(), limit, reserve, id: std.hash.blake3(b), files: [] }
+    let st = InkSnaps { dir: dir.clone(), limit, reserve, id: std.hash.blake3(b), files: [], pipe }
     try {
         if !std.sys.Fs.exists(dir)? { std.sys.Fs.create_dir_mode(dir, DIR_MODE)? }
         for f in std.sys.Fs.list(dir)? {
@@ -184,12 +190,22 @@ priv fn InkSnaps.read(st: InkSnaps, gr: InkGraph, i: u64, ids: [u32]) needs { Gp
     if n > gr.prefix_cap { fail GpuError { message: "$n tokens do not fit in the prefix cache" } }
     let want = ink_snap_check(read_part(path, 0, HEAD_BYTES)?, ink_snap_key(st.id, ids), n, len)?
     if file_size(path)? != DATA_AT + len { fail GpuError { message: "wrong length" } }
-    let stage = gr.g.buffer(len)?
+    let stage = gr.g.buffer(std.num.min(PIECE_BYTES, len))?
     defer { stage.release() }
-    stage.upload(0, path, DATA_AT, len)?
     // The prefix caches are empty here, and the caller fills them again when the digests are wrong.
-    if snap_copy(gr.g, gr.arena, gr.geo, gr.step_buf, stage, n, len, .Load)? != want { fail GpuError { message: "wrong digest" } }
+    let have = [0u64, 0u64]
+    let at: u64 = 0
+    while at < len {
+        let piece = std.num.min(PIECE_BYTES, len - at)
+        stage.upload(0, path, DATA_AT + at, piece)?
+        have = both(have, snap_copy(gr.g, st.pipe, gr.arena, gr.geo, gr.step_buf, stage, n, at, piece, .Load)?)
+        at += piece
+    }
+    if have != want { fail GpuError { message: "wrong digest" } }
 }
+
+/// The digests of two pieces together.
+priv fn both(x: [u64; 2], y: [u64; 2]) -> [u64; 2] { [x[0].wrapping_add(y[0]), x[1].wrapping_add(y[1])] }
 
 /// Saves the state of the prefix `ids`, which the prefix caches of `gr` hold, unless there is a file already or the disk is too
 /// full. The oldest files make room. Returns whether it wrote a file.
@@ -208,15 +224,22 @@ pub fn InkSnaps.save(mut st: InkSnaps, gr: InkGraph, ids: [u32]) -> bool needs {
         total -= st.files[old].len
         st.forget(old)
     }
-    let stage = gr.g.buffer(len)?
+    let stage = gr.g.buffer(std.num.min(PIECE_BYTES, len))?
     defer { stage.release() }
-    let digest = snap_copy(gr.g, gr.arena, gr.geo, gr.step_buf, stage, n, len, .Save)?
+    // The digests go into the header, before the data. So the GPU copies every piece twice, which takes a few milliseconds.
+    let digest = [0u64, 0u64]
+    let at: u64 = 0
+    while at < len {
+        let piece = std.num.min(PIECE_BYTES, len - at)
+        digest = both(digest, snap_copy(gr.g, st.pipe, gr.arena, gr.geo, gr.step_buf, stage, n, at, piece, .Save)?)
+        at += piece
+    }
     let key = ink_snap_key(st.id, ids)
     let name = hex_of(key)
     let path = "${st.dir}/$name.ink"
     let head = ink_snap_head(key, n, len, digest)
     while head.len() < DATA_AT { head.push(0u8) }
-    try { write_snap(path, head, stage, len)? } catch {
+    try { st.write(gr, path, head, stage, n, len)? } catch {
         std.sys.IoError { kind, .. } => fail GpuError { message: "cannot write $path: $kind" },
         GpuError { message } => fail GpuError { message },
     }
@@ -226,17 +249,18 @@ pub fn InkSnaps.save(mut st: InkSnaps, gr: InkGraph, ids: [u32]) -> bool needs {
 }
 
 /// Writes the file under another name and renames it, so that no process sees half a file.
-priv fn write_snap(path: str, head: [u8], stage: Buf, len: u64) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
+priv fn InkSnaps.write(st: InkSnaps, gr: InkGraph, path: str, head: [u8], stage: Buf, n: u64, len: u64) needs { GpuSys, std.sys.Fs } fails { GpuError, std.sys.IoError } {
     let f = std.sys.AtomicFile.create(path, FILE_MODE)?
     let block: Vec<u8> = Vec.filled(std.num.min(COPY_BYTES, len), 0u8)
     let err: Option<GpuError> = try {
         f.write_all(head)?
         let at: u64 = 0
         while at < len {
-            let n = std.num.min(COPY_BYTES, len - at)
-            stage.read(at, mut block[0..n])?
-            f.write_all(block[0..n])?
-            at += n
+            if at % PIECE_BYTES == 0 { let _digest = snap_copy(gr.g, st.pipe, gr.arena, gr.geo, gr.step_buf, stage, n, at, std.num.min(PIECE_BYTES, len - at), .Save)? }
+            let some = std.num.min(COPY_BYTES, len - at)
+            stage.read(at % PIECE_BYTES, mut block[0..some])?
+            f.write_all(block[0..some])?
+            at += some
         }
         .None
     } catch {

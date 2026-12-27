@@ -5,18 +5,23 @@
 
 namespace ik {
 
+// Bytes of a chunk of a panel, by the type of its weights.
+static __device__ constexpr uint32_t chunk_bytes(const uint8_t *) { return 512; }
+static __device__ constexpr uint32_t chunk_bytes(const Narrow *) { return 256; }
+
 // Adds panel * X^T to acc. panel is a packed panel of CH chunks (load.cu), x is [row][16 * CH].
 // acc[j] gets output columns g and g + 8 of rows row0 + 8j + 2t and + 1 (mma.cuh).
 // stride is the length of a row of x. U is the number of chunks in flight.
-template <uint32_t CH, uint32_t GROUPS, uint32_t U>
-static __device__ __forceinline__ void panel_product(const uint8_t *panel, const bf16 *x, uint32_t stride, uint32_t row0, uint32_t n_rows, float (*acc)[4]) {
+template <uint32_t CH, uint32_t GROUPS, uint32_t U, class W>
+static __device__ __forceinline__ void panel_product(const W *panel, const bf16 *x, uint32_t stride, uint32_t row0, uint32_t n_rows, float (*acc)[4]) {
     static_assert(CH % U == 0 && U % 2 == 0, "whole batches of chunk pairs");
     const uint32_t lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
     const uint4 *w = (const uint4 *)panel + lane;
     for (uint32_t c = 0; c < CH; c += U) {
-        uint4 p[U], b[GROUPS][U / 2];
+        constexpr uint32_t EACH = 512 / chunk_bytes((W *)nullptr); // chunks in 16 bytes
+        uint4 p[U / EACH], b[GROUPS][U / 2];
 #pragma unroll
-        for (uint32_t u = 0; u < U; u++) p[u] = w[(c + u) * 32];
+        for (uint32_t u = 0; u < U / EACH; u++) p[u] = w[(c / EACH + u) * 32];
 #pragma unroll
         for (uint32_t j = 0; j < GROUPS; j++) {
             const uint32_t r = row0 + 8 * j + g;
@@ -26,12 +31,18 @@ static __device__ __forceinline__ void panel_product(const uint8_t *panel, const
         }
         loads_first();
 #pragma unroll
-        for (uint32_t u = 0; u < U; u++)
+        for (uint32_t u = 0; u < U; u++) {
+            uint4 q = p[u / EACH];
+            if (EACH == 2) {
+                const uint32_t x = u % 2 ? q.z : q.x, y = u % 2 ? q.w : q.y;
+                q = make_uint4(widen(x << 8), widen(x), widen(y << 8), widen(y));
+            }
 #pragma unroll
             for (uint32_t j = 0; j < GROUPS; j++) {
                 const uint32_t bb[2] = {u % 2 ? b[j][u / 2].z : b[j][u / 2].x, u % 2 ? b[j][u / 2].w : b[j][u / 2].y};
-                mma_bf16(acc[j], (const uint32_t *)&p[u], bb);
+                mma_bf16(acc[j], (const uint32_t *)&q, bb);
             }
+        }
     }
 }
 
@@ -51,12 +62,12 @@ static __device__ __forceinline__ void panel_store(float (*acc)[4], uint32_t row
 // A product adds up 4 parts of its inputs, each on its own, in order. With few rows the 4 warps of a block take a part
 // each of one panel. With many rows a warp takes one panel after part, and the 4 warps take 4 panels, which share X.
 // put(row, column in the panel, value) stores the result.
-template <uint32_t CH, uint32_t GROUPS, uint32_t U, class F>
-static __device__ __forceinline__ void product_few(const uint8_t *m, const bf16 *x, uint32_t row0, uint32_t n, F put) {
+template <uint32_t CH, uint32_t GROUPS, uint32_t U, class W, class F>
+static __device__ __forceinline__ void product_few(const W *m, const bf16 *x, uint32_t row0, uint32_t n, F put) {
     __shared__ float sh[3][32][GROUPS][4];
     const uint32_t part = threadIdx.x / 32, lane = threadIdx.x % 32;
     float acc[GROUPS][4] = {};
-    panel_product<CH / 4, GROUPS, U>(m + part * (CH / 4) * 512, x + part * CH * 4, CH * 16, row0, n, acc);
+    panel_product<CH / 4, GROUPS, U>(m + part * (CH / 4) * chunk_bytes(m), x + part * CH * 4, CH * 16, row0, n, acc);
     if (part)
 #pragma unroll
         for (uint32_t i = 0; i < 4 * GROUPS; i++) sh[part - 1][lane][i / 4][i % 4] = acc[i / 4][i % 4];
@@ -68,12 +79,12 @@ static __device__ __forceinline__ void product_few(const uint8_t *m, const bf16 
         for (uint32_t i = 0; i < 4 * GROUPS; i++) acc[i / 4][i % 4] = add(acc[i / 4][i % 4], sh[p][lane][i / 4][i % 4]);
     panel_store<GROUPS>(acc, row0, n, put);
 }
-template <uint32_t CH, uint32_t GROUPS, uint32_t U, class F>
-static __device__ __forceinline__ void product_many(const uint8_t *m, const bf16 *x, uint32_t row0, uint32_t n, F put) {
+template <uint32_t CH, uint32_t GROUPS, uint32_t U, class W, class F>
+static __device__ __forceinline__ void product_many(const W *m, const bf16 *x, uint32_t row0, uint32_t n, F put) {
     float sum[GROUPS][4];
     for (uint32_t part = 0; part < 4; part++) {
         float acc[GROUPS][4] = {};
-        panel_product<CH / 4, GROUPS, U>(m + part * (CH / 4) * 512, x + part * CH * 4, CH * 16, row0, n, acc);
+        panel_product<CH / 4, GROUPS, U>(m + part * (CH / 4) * chunk_bytes(m), x + part * CH * 4, CH * 16, row0, n, acc);
 #pragma unroll
         for (uint32_t i = 0; i < 4 * GROUPS; i++) sum[i / 4][i % 4] = part ? add(sum[i / 4][i % 4], acc[i / 4][i % 4]) : acc[i / 4][i % 4];
     }
@@ -96,8 +107,9 @@ static __device__ __forceinline__ void product_many(const uint8_t *m, const bf16
         SETUP                                                                                                 \
         if (panel >= panels || row0 >= n) return;                                                             \
         const auto put = [&](uint32_t r, uint32_t i, float v) { PUT; };                                       \
-        if constexpr (SPLIT) product_few<CH, GROUPS, U>(m + (uint64_t)panel * CH * 512, X, row0, n, put);               \
-        else product_many<CH, GROUPS, U>(m + (uint64_t)panel * CH * 512, X, row0, n, put);                    \
+        m += (uint64_t)panel * CH * chunk_bytes(m);                                                           \
+        if constexpr (SPLIT) product_few<CH, GROUPS, U>(m, X, row0, n, put);                                  \
+        else product_many<CH, GROUPS, U>(m, X, row0, n, put);                                                 \
     }
 
 // The projection reads q, r, gate, and sink from input 0, k from input 1, and v from input 2. Without messages
@@ -140,24 +152,34 @@ IK_DENSE(ik_router_t1, true, 1, 144, 18, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 IK_DENSE(ik_router_t4, true, 4, 144, 6, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 IK_DENSE(ik_router_t8, false, 8, 144, 4, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 
-// Logits 30 * tanh(z / 30) of the rows that need them, or z for the drafter, which caps its scores later. In PHASE_LAST that is the last row, stored as row 0.
+// Logits 30 * tanh(z / 30) of the rows that need them. In PHASE_LAST that is the last row, stored as row 0. The drafter has its own
+// copy of the matrix. It takes z, and caps its scores later.
 // The matrix is large, so 4 warps take 4 panels also with few rows. grid (panels / 4, 1); block 128
 // It does not fit in the L2 cache. ik_head_t8 has grid (rows / 64, panels / 4), so that blocks with the same panels run together.
 #define IK_HEAD_SETUP                                                                                         \
     const uint8_t *m = w + W_HEAD;                                                                            \
     const bf16 *x = (const bf16 *)(a + A_XIN);                                                                \
     if (st->phase == PHASE_LAST) { x += (uint64_t)(n - 1) * D; n = 1; }                                       \
-    if (st->phase == PHASE_DRAFT) n = n / DB * DM;                                                            \
     float *y = (float *)(a + A_LOGITS);                                                                       \
     panels = (VOCAB + 15) / 16;
-#define IK_HEAD_PUT y[(uint64_t)r * VOCAB_ROWS + 16 * panel + i] = st->phase == PHASE_DRAFT ? v : 30.0f * tanhf(v / 30.0f)
+#define IK_HEAD_PUT y[(uint64_t)r * VOCAB_ROWS + 16 * panel + i] = 30.0f * tanhf(v / 30.0f)
+#define IK_D_HEAD_SETUP                                                                                       \
+    const Narrow *m = (const Narrow *)(w + geo.draft_w + DW_HEAD);                                            \
+    const bf16 *x = (const bf16 *)(a + A_XIN);                                                                \
+    n = n / DB * DM;                                                                                          \
+    float *y = (float *)(a + A_LOGITS);                                                                       \
+    panels = (VOCAB + 15) / 16;
+#define IK_D_HEAD_PUT y[(uint64_t)r * VOCAB_ROWS + 16 * panel + i] = v
 IK_DENSE(ik_head_t1, false, 1, 144, 18, IK_HEAD_SETUP, x, IK_HEAD_PUT)
 IK_DENSE(ik_head_t4, false, 4, 144, 6, IK_HEAD_SETUP, x, IK_HEAD_PUT)
+IK_DENSE(ik_d_head_t1, false, 1, 144, 18, IK_D_HEAD_SETUP, x, IK_D_HEAD_PUT)
+IK_DENSE(ik_d_head_t4, false, 4, 144, 6, IK_D_HEAD_SETUP, x, IK_D_HEAD_PUT)
 #undef IK_BLOCK_PANEL
 #undef IK_BLOCK_ROWS
 #define IK_BLOCK_PANEL blockIdx.y
 #define IK_BLOCK_ROWS blockIdx.x
 IK_DENSE(ik_head_t8, false, 8, 144, 4, IK_HEAD_SETUP, x, IK_HEAD_PUT)
+IK_DENSE(ik_d_head_t8, false, 8, 144, 4, IK_D_HEAD_SETUP, x, IK_D_HEAD_PUT)
 #undef IK_BLOCK_PANEL
 #undef IK_BLOCK_ROWS
 #define IK_BLOCK_PANEL blockIdx.x
@@ -165,7 +187,7 @@ IK_DENSE(ik_head_t8, false, 8, 144, 4, IK_HEAD_SETUP, x, IK_HEAD_PUT)
 
 // The context of the drafter: 4 taps of a token to one vector, and that to the keys and values of its 5 layers.
 #define IK_FC_SETUP                                                                                           \
-    const uint8_t *m = w + geo.draft_w + DW_FC;                                                               \
+    const Narrow *m = (const Narrow *)(w + geo.draft_w + DW_FC);                                              \
     const bf16 *x = (const bf16 *)(a + A_TAP);                                                                \
     bf16 *y = (bf16 *)(a + DA_C);                                                                             \
     panels = D / 16;
@@ -173,7 +195,7 @@ IK_DENSE(ik_d_fc_t1, true, 1, 576, 18, IK_FC_SETUP, x, IK_WO_PUT)
 IK_DENSE(ik_d_fc_t4, true, 4, 576, 6, IK_FC_SETUP, x, IK_WO_PUT)
 IK_DENSE(ik_d_fc_t8, false, 8, 576, 4, IK_FC_SETUP, x, IK_WO_PUT)
 #define IK_KV_SETUP                                                                                           \
-    const uint8_t *m = w + geo.draft_w + DW_KV;                                                               \
+    const Narrow *m = (const Narrow *)(w + geo.draft_w + DW_KV);                                              \
     const bf16 *x = (const bf16 *)(a + DA_C);                                                                 \
     bf16 *y = (bf16 *)(a + DA_KV);                                                                            \
     panels = DKV / 16;
@@ -184,9 +206,9 @@ IK_DENSE(ik_d_kv_t8, false, 8, 144, 4, IK_KV_SETUP, x, IK_KV_PUT)
 
 // The products of a query block in layer chunk & 0xFFFF: the convolution weights (chunk >> 16 is 0 for attention and 1 for the
 // MLP), queries, keys and values, the attention output, gate and up, down, and the factors of the pair scores.
-#define IK_D_LAYER w + geo.draft_w + DW_LAYERS + (c.chunk & 0xFFFFu) * DL_ALL
+#define IK_D_LAYER (const Narrow *)(w + geo.draft_w + DW_LAYERS + (c.chunk & 0xFFFFu) * DL_ALL)
 #define IK_COEF_SETUP                                                                                         \
-    const uint8_t *m = IK_D_LAYER + DL_COEF + (c.chunk >> 16) * COEF_BYTES;                                   \
+    const Narrow *m = IK_D_LAYER + DL_COEF + (c.chunk >> 16) * COEF_BYTES;                                    \
     const bf16 *x = (const bf16 *)(a + DA_N);                                                                 \
     float *y = (float *)(a + DA_COEF);                                                                        \
     panels = DCOEF / 16;
@@ -197,7 +219,8 @@ IK_DENSE(ik_d_coef_t8, false, 8, 144, 4, IK_COEF_SETUP, x, IK_COEF_PUT)
 // The keys and values are products with the same weights as in the context.
 #define IK_QKV_SETUP                                                                                          \
     const uint32_t queries = DQ * HD / 16;                                                                    \
-    const uint8_t *m = panel < queries ? IK_D_LAYER + DL_Q : w + geo.draft_w + DW_KV + ((c.chunk & 0xFFFFu) * 128ull - queries) * 144 * 512; \
+    const Narrow *m = panel < queries ? IK_D_LAYER + DL_Q                                                     \
+                                      : (const Narrow *)(w + geo.draft_w + DW_KV) + ((c.chunk & 0xFFFFu) * 128ull - queries) * 144 * 256; \
     const bf16 *x = (const bf16 *)(a + DA_X);                                                                 \
     bf16 *y = (bf16 *)(a + DA_QKV);                                                                           \
     panels = DQKV / 16;
@@ -206,7 +229,7 @@ IK_DENSE(ik_d_qkv_t1, true, 1, 144, 18, IK_QKV_SETUP, x, IK_QKV_PUT)
 IK_DENSE(ik_d_qkv_t4, true, 4, 144, 6, IK_QKV_SETUP, x, IK_QKV_PUT)
 IK_DENSE(ik_d_qkv_t8, false, 8, 144, 4, IK_QKV_SETUP, x, IK_QKV_PUT)
 #define IK_O_SETUP                                                                                            \
-    const uint8_t *m = IK_D_LAYER + DL_O;                                                                     \
+    const Narrow *m = IK_D_LAYER + DL_O;                                                                      \
     const bf16 *x = (const bf16 *)(a + DA_ATT);                                                               \
     bf16 *y = (bf16 *)(a + DA_OUT);                                                                           \
     panels = D / 16;
@@ -214,7 +237,7 @@ IK_DENSE(ik_d_o_t1, true, 1, 256, 16, IK_O_SETUP, x, IK_WO_PUT)
 IK_DENSE(ik_d_o_t4, true, 4, 256, 4, IK_O_SETUP, x, IK_WO_PUT)
 IK_DENSE(ik_d_o_t8, false, 8, 256, 4, IK_O_SETUP, x, IK_WO_PUT)
 #define IK_UP_SETUP                                                                                           \
-    const uint8_t *m = IK_D_LAYER + DL_UP;                                                                    \
+    const Narrow *m = IK_D_LAYER + DL_UP;                                                                     \
     const bf16 *x = (const bf16 *)(a + DA_X);                                                                 \
     bf16 *y = (bf16 *)(a + DA_UP);                                                                            \
     panels = 2 * DFF / 16;
@@ -223,7 +246,7 @@ IK_DENSE(ik_d_up_t1, true, 1, 144, 18, IK_UP_SETUP, x, IK_UP_PUT)
 IK_DENSE(ik_d_up_t4, true, 4, 144, 6, IK_UP_SETUP, x, IK_UP_PUT)
 IK_DENSE(ik_d_up_t8, false, 8, 144, 4, IK_UP_SETUP, x, IK_UP_PUT)
 #define IK_DOWN_SETUP                                                                                         \
-    const uint8_t *m = IK_D_LAYER + DL_DOWN;                                                                  \
+    const Narrow *m = IK_D_LAYER + DL_DOWN;                                                                   \
     const bf16 *x = (const bf16 *)(a + DA_ACT);                                                               \
     bf16 *y = (bf16 *)(a + DA_OUT);                                                                           \
     panels = D / 16;
@@ -231,7 +254,7 @@ IK_DENSE(ik_d_down_t1, true, 1, 432, 18, IK_DOWN_SETUP, x, IK_WO_PUT)
 IK_DENSE(ik_d_down_t4, true, 4, 432, 6, IK_DOWN_SETUP, x, IK_WO_PUT)
 IK_DENSE(ik_d_down_t8, false, 8, 432, 4, IK_DOWN_SETUP, x, IK_WO_PUT)
 #define IK_HID_SETUP                                                                                          \
-    const uint8_t *m = w + geo.draft_w + DW_HID;                                                              \
+    const Narrow *m = (const Narrow *)(w + geo.draft_w + DW_HID);                                             \
     const bf16 *x = (const bf16 *)(a + A_XIN);                                                                \
     float *y = (float *)(a + DA_HID);                                                                         \
     n = n / DB * DM;                                                                                          \

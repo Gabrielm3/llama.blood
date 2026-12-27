@@ -406,6 +406,7 @@ static const struct { const char *name; uint32_t block; } bc_ink[] = {
     {"ik_ctrl_down_t1", 256}, {"ik_ctrl_down_t4", 256}, {"ik_ctrl_up_t1", 128}, {"ik_ctrl_up_t8", 128}, {"ik_ctrl_blend", 288},
     {"ik_proj_t1", 128}, {"ik_proj_t4", 128}, {"ik_proj_t8", 128}, {"ik_wo_t1", 128}, {"ik_wo_t4", 128}, {"ik_wo_t8", 128},
     {"ik_router_t1", 128}, {"ik_router_t4", 128}, {"ik_router_t8", 128}, {"ik_head_t1", 128}, {"ik_head_t4", 128}, {"ik_head_t8", 128},
+    {"ik_d_head_t1", 128}, {"ik_d_head_t4", 128}, {"ik_d_head_t8", 128},
     {"ik_pro", 128}, {"ik_attn_shared", 128}, {"ik_attn_wide", 128}, {"ik_attn_own", 128}, {"ik_attn_run", 256}, {"ik_merge", 96},
     {"ik_route", 288}, {"ik_group", 512}, {"ik_act", 160}, {"ik_up_nv4_t1", 128}, {"ik_up_nv4_t4", 128}, {"ik_up_mx8_t1", 128}, {"ik_up_mx8_t4", 128},
     {"ik_down_nv4_t1", 128}, {"ik_down_nv4_t4", 128}, {"ik_down_mx8_t1", 128}, {"ik_down_mx8_t4", 128}, {"ik_fetch", 64}, {"ik_argmax", 256},

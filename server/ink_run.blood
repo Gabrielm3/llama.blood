@@ -74,7 +74,11 @@ pub fn InkRun.new(move gr: bcpp.InkGraph, move snaps: bcpp.InkSnaps, marks: InkM
 pub fn InkRun.turn(mut r: InkRun, shared: [u32], agents: u64) needs { bcpp.GpuSys } {
     if r.held.turn(shared) is .Some(history) { if (try r.gr.rewind(history)) is .Err(_) { r.held = bcpp.InkHeld.new() } }
     r.asked = false
-    r.crew = bcpp.InkCrew.new(shared.len(), r.crew.spec, 0)
+    // What the rounds of the last group learned about the GPU and the drafter stays.
+    let crew = bcpp.InkCrew.new(shared.len(), r.crew.spec, 0)
+    r.crew.pace.turn(shared.len())
+    crew.pace = r.crew.pace.clone()
+    r.crew = move crew
     for a in 0u64..agents { r.crew.lanes.push(bcpp.InkLane { agent: a.to_u32(), token: 0, pos: 0, room: 0 }) }
 }
 

@@ -31,12 +31,20 @@ def rope(x: np.ndarray, pos: np.ndarray) -> np.ndarray:
     return np.concatenate([lo * c - hi * s, hi * c + lo * s], -1)
 
 
+def narrow(x: np.ndarray) -> np.ndarray:
+    """The weights as our kernels keep them: 4 bits of the exponent and 3 of the fraction, from 2^-14 to 3.75 (draft.cuh)."""
+    bits = x.astype(np.float32).view(np.uint32) >> 16
+    low = 113 << 3
+    code = np.clip((((bits & 0x7FFF) + 7 + (bits >> 4 & 1)) >> 4).astype(np.int64) - low, 0, 127).astype(np.uint32)
+    return ((bits & 0x8000 | (code + low) << 4) << 16).astype(np.uint32).view(np.float32)
+
+
 class Drafter:
     def __init__(self, drafter: str, model: str):
         t = Tensors(f"{drafter}/model.safetensors")
-        self.w = {k: t[k] for k in t.head}
+        self.w = {k: narrow(t[k]) if k.endswith(("proj.weight", "projection.weight", "fc.weight")) else t[k] for k in t.head}
         m = Tensors(f"{model}/model-00001-of-00001.safetensors")
-        self.head = m["model.llm.unembed.weight"][:VOCAB]
+        self.head = narrow(m["model.llm.unembed.weight"][:VOCAB])
         self.table, self.table_norm = m["model.llm.embed.weight"], m["model.llm.embed_norm.weight"]
 
     def context(self, taps: np.ndarray, first: int) -> None:

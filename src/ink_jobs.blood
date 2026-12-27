@@ -158,6 +158,10 @@ priv fn job_run(g: Gpu, m: InkModel, j: InkJob, out: str) needs { GpuSys, std.sy
         gr.step(rows, INK_DECODE)?
         gr.step(rows, INK_DECODE)?
         save_bytes("$out/${j.name}.times", gr.times(rows, INK_DECODE)?)?
+        if gr.drafter {
+            for _i in 0u64..2 { let _guesses = gr.draft(crew.lanes, base, 0.0f32)? }
+            save_bytes("$out/${j.name}_draft.times", gr.draft_times(crew.lanes, base)?)?
+        }
         if np >= INK_ROWS && !j.private_kv {
             // The last tokens of the prefix once more. This spoils the caches, so it comes last.
             let again: Vec<InkRow> = [InkRow { agent: INK_PREFIX, pos: (np - INK_FILL_ROWS + k).to_u32(), prefix_len: 0, token: j.prefix[np - INK_FILL_ROWS + k], depth: k.to_u32() } for k in 0u64..INK_FILL_ROWS]
