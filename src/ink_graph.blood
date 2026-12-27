@@ -26,9 +26,14 @@ priv const BEST_BYTES: u64 = 512
 pub struct InkRow { pub agent: u32, pub pos: u32, pub prefix_len: u32, pub token: u32, pub depth: u32 }
 
 /// The two best tokens of a row, the token that its agent draws, and the logits of these and of the token in the next row.
-/// `sum` is that of exp(logit - 30) over all tokens, for agents with filters.
+/// `sum` is that of exp((logit - top) / temperature) over all tokens, or that of exp(logit - 30) for agents with filters.
+/// For the token in the next row of an agent that draws, `p` is the chance that the agent draws it, and `behind` is how far its
+/// logit / temperature + noise is below that of the draw.
 @derive(Copy)
-pub struct InkOut { pub id: u32, pub id2: u32, pub top: f32, pub top2: f32, pub pick: u32, pub pick_z: f32, pub next_z: f32, pub sum: f32 }
+pub struct InkOut {
+    pub id: u32, pub id2: u32, pub top: f32, pub top2: f32, pub pick: u32, pub pick_z: f32, pub next_z: f32, pub sum: f32,
+    pub p: f64 = 0.0, pub behind: f64 = std.f64.INFINITY,
+}
 
 /// The kernels of a visit. Those with several sizes follow each other, for few rows first.
 priv const K_CTRL_DOWN: u64 = 0
@@ -143,7 +148,7 @@ pub fn ink_pipes(g: Gpu) -> Vec<Pipe> needs { GpuSys } fails { GpuError } {
     out
 }
 
-/// The caches for one shared prefix and up to 16 agents, and the scratch of a step.
+/// The caches for one shared prefix and up to 32 agents, and the scratch of a step.
 pub struct InkGraph {
     priv g: Gpu
     priv s: InkScratch
@@ -158,6 +163,8 @@ pub struct InkGraph {
     pub agents: u64
     pub tail_cap: u64
     pub drafter: bool
+    /// The first position of the prefix that the drafter's ring still has. The drafter does not look further back.
+    pub ring_from: u64
     /// Runs every kernel in its own command buffer and adds its GPU time to `kernel_ns`.
     pub split: bool
     pub kernel_ns: Vec<u64>
@@ -181,7 +188,7 @@ priv fn bucket(n: u64) -> u64 {
 }
 
 pub fn InkGraph.open(m: InkModel, prefix_cap: u64, agents: u64, tail_cap: u64) -> InkGraph needs { GpuSys } fails { GpuError } {
-    if agents == 0 || agents > 16 { fail GpuError { message: "want 1 to 16 agents" } }
+    if agents == 0 || agents > INK_CREW { fail GpuError { message: "want 1 to $INK_CREW agents" } }
     if prefix_cap > INK_POSITIONS || tail_cap > INK_POSITIONS - prefix_cap { fail GpuError { message: "a prefix of $prefix_cap and $tail_cap more tokens exceed the limit of $INK_POSITIONS tokens" } }
     let cap_p = std.num.max(1, (prefix_cap + 255) / 256) * 256
     let cap_t = std.num.max(1, (tail_cap + 63) / 64) * 64
@@ -194,7 +201,7 @@ pub fn InkGraph.open(m: InkModel, prefix_cap: u64, agents: u64, tail_cap: u64) -
     step_buf.write(INK_AGENTS_OFF, greedy)?
     InkGraph {
         g: m.g, s: m.s, weights: m.weights, pipes: m.pipes.clone(), blocks, arena, caches: c, geo: c.geo(m.w.layer(INK_LAYERS)), step_buf,
-        prefix_cap: cap_p, agents, tail_cap: cap_t, drafter: m.drafter, split: false, kernel_ns: Vec.filled(ALL_KERNELS + D_ALL_KERNELS, 0u64), trace: "", inject: "", draws: Vec.filled(16, InkDraw.greedy()), gpu_ns: 0,
+        prefix_cap: cap_p, agents, tail_cap: cap_t, drafter: m.drafter, ring_from: 0, split: false, kernel_ns: Vec.filled(ALL_KERNELS + D_ALL_KERNELS, 0u64), trace: "", inject: "", draws: Vec.filled(INK_CREW, InkDraw.greedy()), gpu_ns: 0,
     }
 }
 
@@ -210,7 +217,7 @@ pub fn InkGraph.sample(mut gr: InkGraph, a: u64, d: InkDraw) needs { GpuSys } fa
     let b = std.bytes.Bytes.new()
     b.push_u64_le(d.key())
     b.push_u32_le(std.f32.to_bits(if d.temperature > 0.0f32 { 1.0f32 / d.temperature } else { 0.0f32 }))
-    b.push_u32_le(0)
+    b.push_u32_le(if d.filters() { 1 } else { 0 })
     gr.step_buf.write(INK_AGENTS_OFF + 16 * a, b)?
 }
 
@@ -305,13 +312,15 @@ pub fn InkGraph.step(mut gr: InkGraph, rows: [InkRow], phase: u32) needs { GpuSy
     let n = rows.len()
     let shared = rows[0].agent == INK_PREFIX
     let last: u64 = 0
-    let deep = false
+    let depth: u64 = 0
     let filters = false
     for r in rows {
         last = std.num.max(last, r.pos.to_u64())
-        if r.depth > 0 { deep = true }
+        depth = std.num.max(depth, r.depth.to_u64())
         if r.agent != INK_PREFIX && gr.draws[r.agent].filters() { filters = true }
     }
+
+    let deep = depth > 0
 
     // Grid sizes for the rounded row count. The dense products have kernels with blocks of 8, 32, and 64 rows. Up to 16
     // rows, blocks of 8 are faster: they wait for memory less often. The head is too large for the L2 cache, so it reads its
@@ -391,7 +400,7 @@ pub fn InkGraph.step(mut gr: InkGraph, rows: [InkRow], phase: u32) needs { GpuSy
         gr.go(mut x, v, K_DOWN + big, [36, jobs], false)?
         if deep { gr.go(mut x, v, K_SUM, [rn, 1], false)? }
         gr.go(mut x, v, K_POST + (if deep { 1u64 } else { 0u64 }), [rn, 1], false)?
-        if n > INK_NOW { gr.go(mut x, v, K_HISTORY, [if one { 12 } else { rn }, 1], false)? }
+        if depth >= INK_NOW { gr.go(mut x, v, K_HISTORY, [if one { 12 } else { rn }, 1], false)? }
         if gr.trace != "" {
             gr.dump(v, "att", gr.s.att, 1, n, 6144)?
             gr.dump(v, "wo", gr.s.wo, 1, n, INK_D * 2)?
@@ -405,7 +414,7 @@ pub fn InkGraph.step(mut gr: InkGraph, rows: [InkRow], phase: u32) needs { GpuSy
     }
     let heads = phase != INK_FILL
     let last_only = phase == INK_LAST
-    if heads { gr.go(mut x, 0, K_HEAD + (if last_only { 0u64 } else { th }), [3126, if last_only { 1 } else if th < 2 { 1 } else { up_to(rn, 64) }], gr.drafter)? }
+    if heads { gr.go(mut x, 0, K_HEAD + (if last_only { 0u64 } else { th }), if last_only || th < 2 { [3126, 1] } else { [up_to(rn, 64), 3126] }, gr.drafter)? }
     if gr.drafter { gr.go(mut x, 0, K_FC + t, [if t == 2 { 36 } else { 144 }, rt], false)? }
     // ik_top uses the same scratch as ik_argmax and adds to its output, so it runs after it.
     let picks = phase == INK_DECODE && filters
@@ -433,7 +442,7 @@ pub fn InkGraph.draft(mut gr: InkGraph, lanes: [InkLane], prefix_len: u64, noise
     let n = lanes.len() * INK_BLOCK
     if !gr.drafter || n == 0 || n > INK_FEW { fail GpuError { message: "cannot guess for ${lanes.len()} agents" } }
     let b = std.bytes.Bytes.new()
-    for x in [1u32, n.to_u32(), gr.agents.to_u32(), INK_ROWS.to_u32(), INK_DRAFT, std.f32.to_bits(noise), prefix_len.to_u32(), 0u32] { b.push_u32_le(x) }
+    for x in [1u32, n.to_u32(), gr.agents.to_u32(), INK_ROWS.to_u32(), INK_DRAFT, std.f32.to_bits(noise), prefix_len.to_u32(), gr.ring_from.to_u32()] { b.push_u32_le(x) }
     for x in [64u64, INK_AGENTS_OFF, INK_OUTPUT_OFF, 0u64] { b.push_u64_le(x) }
     for l in lanes {
         for i in 0u32..INK_BLOCK.to_u32() {
@@ -466,7 +475,7 @@ pub fn InkGraph.draft(mut gr: InkGraph, lanes: [InkLane], prefix_len: u64, noise
     // The logits of the 7 masks of each block.
     let masks = rn / INK_BLOCK * 7
     let th: u64 = if masks <= 8 { 0 } else if masks <= 32 { 1 } else { 2 }
-    gr.go(mut x, 0, K_HEAD + th, [3126, up_to(masks, [8u64, 32, 64][th])], true)?
+    gr.go(mut x, 0, K_HEAD + th, if th < 2 { [3126, 1] } else { [up_to(masks, 64), 3126] }, true)?
     gr.go_draft(mut x, 0, KD_HID, [16, up_to(masks, 32)], false)?
     gr.go_draft(mut x, 0, KD_TOP, [49, masks], false)?
     gr.go_draft(mut x, 0, KD_WALK, [rn / INK_BLOCK, 1], false)?
@@ -534,32 +543,53 @@ pub fn InkGraph.drawn(gr: InkGraph, rows: [InkRow]) -> Vec<InkOut> needs { GpuSy
     let out = gr.outputs(rows.len())?
     let some = false
     for r in rows { if gr.draws[r.agent].filters() { some = true } }
-    if !some { return out }
-    let raw = read_bytes(gr.arena, gr.s.best, rows.len() * BEST_BYTES)?
+    let raw: Vec<u8> = if some { read_bytes(gr.arena, gr.s.best, rows.len() * BEST_BYTES)? } else { [] }
     for i in 0u64..rows.len() {
         let d = gr.draws[rows[i].agent]
-        if !d.filters() { continue }
+        let pos = rows[i].pos.to_u64()
+        let next = i + 1 < rows.len() && rows[i + 1].depth > 0
+        if !d.filters() {
+            if next && d.temperature > 0.0f32 {
+                out[i].p = std.f64.exp((out[i].next_z - out[i].top).to_f64() / d.temperature.to_f64()) / out[i].sum.to_f64()
+                out[i].behind = d.score(out[i].pick_z, pos, out[i].pick) - d.score(out[i].next_z, pos, rows[i + 1].token)
+            }
+            continue
+        }
         let from: Vec<Cand> = [Cand { id: read_u32_le(raw, i * BEST_BYTES + 8 * k), logit: f32_at(raw, i * BEST_BYTES + 8 * k + 4), p: 0.0f32 } for k in 0u64..BEST_BYTES / 8]
         let keep = ink_keep(from, out[i].sum.to_f64(), d, false)
         if keep is .None {
             let bytes = gr.logits(i)?
-            let all: Vec<f32> = [f32_at(bytes, 4 * t) for t in 0u64..INK_VOCAB]
-            from = top(all, 4096)
+            let every: Vec<f32> = [f32_at(bytes, 4 * t) for t in 0u64..INK_VOCAB]
+            from = top(every, 4096)
             keep = ink_keep(from, out[i].sum.to_f64(), d, false)
             if keep is .None {
-                from = top(all, INK_VOCAB)
+                from = top(every, INK_VOCAB)
                 keep = ink_keep(from, out[i].sum.to_f64(), d, true)
             }
         }
         from.truncate(keep ?? from.len())
-        let k = ink_draw(from, d, rows[i].pos.to_u64())
+        let k = ink_draw(from, d, pos)
         out[i].pick = from[k].id
         out[i].pick_z = from[k].logit
         out[i].next_z = -std.f32.MAX
-        if i + 1 < rows.len() && rows[i + 1].depth > 0 { for c in from { if c.id == rows[i + 1].token { out[i].next_z = c.logit } } }
+        if !next { continue }
+        let all = 0.0f64
+        for c in from { all += std.f64.exp((c.logit - from[0].logit).to_f64() / d.temperature.to_f64()) }
+        for c in from {
+            if c.id != rows[i + 1].token { continue }
+            out[i].next_z = c.logit
+            out[i].p = std.f64.exp((c.logit - from[0].logit).to_f64() / d.temperature.to_f64()) / all
+            out[i].behind = d.score(from[k].logit, pos, from[k].id) - d.score(c.logit, pos, c.id)
+        }
     }
     out
 }
+
+/// The convolution history of the prefix, for `rewind`.
+pub fn InkGraph.history(gr: InkGraph) -> Vec<u8> needs { GpuSys } fails { GpuError } { read_bytes(gr.arena, gr.caches.all[4].off, gr.caches.all[4].len)? }
+
+/// Takes the prefix back to the length that it had at `history`. `InkHeld` knows how far that can be.
+pub fn InkGraph.rewind(gr: InkGraph, history: [u8]) needs { GpuSys } fails { GpuError } { gr.arena.write(gr.caches.all[4].off, history)? }
 
 /// Runs tokens `ids[from..]` of one stream, in steps of up to 2,048. `agent` is INK_PREFIX for the shared prefix. The last
 /// step gets `phase`.
@@ -575,13 +605,13 @@ pub fn InkGraph.fill(mut gr: InkGraph, agent: u32, prefix_len: u64, ids: [u32], 
     }
 }
 
-/// Runs all but the last token of every agent. `own[a]` follows the `base` tokens of the shared prefix. Long texts run one after
-/// another, and short ones together.
-pub fn InkGraph.fill_agents(mut gr: InkGraph, own: [Vec<u32>], base: u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+/// Runs all but the last token of some agents. `own[i]` follows the `base` tokens of the shared prefix for `agents[i]`. Long texts
+/// run one after another, and short ones together.
+pub fn InkGraph.fill_agents(mut gr: InkGraph, agents: [u32], own: [Vec<u32>], base: u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let longest: u64 = 0
     for v in own { longest = std.num.max(longest, v.len()) }
     if longest > 256 || own.len() == 1 {
-        for a in 0u64..own.len() { gr.fill(a.to_u32(), base, own[a][0..own[a].len() - 1], 0, INK_FILL)? }
+        for a in 0u64..own.len() { gr.fill(agents[a], base, own[a][0..own[a].len() - 1], 0, INK_FILL)? }
         return
     }
     let each = INK_FEW / own.len()
@@ -590,7 +620,7 @@ pub fn InkGraph.fill_agents(mut gr: InkGraph, own: [Vec<u32>], base: u64) needs 
         let rows: Vec<InkRow> = []
         for a in 0u64..own.len() {
             for x in done..std.num.max(done, std.num.min(own[a].len() - 1, done + each)) {
-                rows.push(InkRow { agent: a.to_u32(), pos: (base + x).to_u32(), prefix_len: base.to_u32(), token: own[a][x], depth: (x - done).to_u32() })
+                rows.push(InkRow { agent: agents[a], pos: (base + x).to_u32(), prefix_len: base.to_u32(), token: own[a][x], depth: (x - done).to_u32() })
             }
         }
         gr.step(rows, INK_FILL)?

@@ -2,9 +2,9 @@
 # Compiles src/kernels/cuda/*.cu for the A100 (sm_80), L4 (sm_89), and H100 (sm_90), and writes
 # src/kernels/cuda/kernels_fatbin.h, which src/cuda_bridge.c embeds. Needs nvcc and xxd.
 # Run it before `blood build`: bash tools/build_cuda.sh
-# BC_ARCHS="80 89 90" picks other GPUs. BC_INK=1 adds the Inkling 2 kernels for the RTX PRO 6000 (BC_ARCHS=120a). On older
-# GPUs they run their 4-bit and 8-bit products in slow software, for the memory checker only. With BC_INK_TIMES=1 every
-# Inkling kernel records when it runs, for `blood_cpp jobs` with "times".
+# BC_ARCHS="80 89 90" picks other GPUs. BC_INK=1 adds the Inkling 2 kernels, for the RTX PRO 6000 (BC_ARCHS=120a) or the H100
+# (BC_ARCHS=90). The H100 has no 4-bit products, so there the kernels widen the weights to half floats. With BC_INK_TIMES=1
+# every Inkling kernel records when it runs, for `blood_cpp jobs` with "times".
 set -euo pipefail
 cd "$(dirname "$0")/../src/kernels/cuda"
 rm -f kernels.fatbin kernels_fatbin.h

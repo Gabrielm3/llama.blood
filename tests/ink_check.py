@@ -112,6 +112,9 @@ def jobs(cases_path, out):
           + [run("long_private_c1", p32, suf[:1], 32, private_kv=True)] + [run(f"long_c{n}", p32, suf[:n], 32) for n in (1, 6, 16)]
           # The last step of a shared prefix of 4,096 tokens has 86 rows, and a private copy goes in steps of other sizes.
           + [run("4k_private_c1", p4, suf[:1], 32, private_kv=True)] + [run(f"4k_c{n}", p4, suf[:n], 32) for n in (1, 6, 16)])
+    # Agents whose own texts differ by more than the window of the SWA layers. Each must get what it gets alone.
+    far = {n: [p32[9000 + 40 * i:][:40 + 130 * (i * 16 // n)] for i in range(n)] for n in (2, 16)}
+    write("apart", [run(f"apart_c{n}", p4, far[n], 48) for n in far] + [run(f"alone_c{n}_{i}", p4, [far[n][i]], 48) for n, i in ((2, 1), (16, 0), (16, 9), (16, 15))])
     # Guesses that are wrong on purpose. The result must be the one without guesses, bit for bit.
     back = lambda name, prefix, agents, t: job(op="rollback", name=name, prefix=prefix, suffixes=suf[:agents], n=64, temperature=t, seed=7)
     write("rollback", [back(f"{k}_c{n}_t{t}", p, n, t) for k, p, n, t in (("4k", p4, 1, 0.8), ("4k", p4, 4, 0.0), ("4k", p4, 16, 1.0), ("32k", p32, 1, 0.0), ("32k", p32, 16, 0.0), ("32k", p32, 16, 0.8))])
@@ -125,17 +128,39 @@ def jobs(cases_path, out):
     few = drawn[1:2] + drawn[3:4]
     # With this min_p the host draws from all tokens, with noise that it computes in 64 bits. It must draw what the GPU does.
     host = run("4k_c1_t0.8_host", p4, suf[:1], 128, temperature=0.8, seed=11, min_p=1e-37)
+    if os.path.exists("/results/headline/ids.json"):
+        ids = json.load(open("/results/headline/ids.json"))
+        n = next(i for i in range(len(ids[0])) if len({x[i] for x in ids}) > 1)
+        repo, own = ids[0][:n], [x[n:] for x in ids]
+        go = lambda tag, t, **k: run(f"headline_t{t}_{tag}", repo, own, 512, temperature=t, seed=11, **k)
+        write("headline_times", [run(f"times_head_w{w}", repo, own, 24, times=True, **({"spec": "ze", "width": w, "noise": 0.5} if w > 1 else {})) for w in (1, 2, 4, 8)])
+        write("headline", [go("plain", 0.0)] + [go(f"{m}_w{w}_n0.5", 0.0, spec=m, width=w, noise=0.5) for m, w in (("ze", 2), ("ze", 4), ("ze", 8), ("ze", 0))]
+              + [go("plain", 1.0)] + [go(f"{m}_w{w}_n0.5", 1.0, spec=m, width=w, noise=0.5) for m, w in (("ze", 8), ("ze", 0), ("mze", 8), ("mze", 0))])
+        # The final matrix, 3 times over: the 4K prompt, a book, and a repository, with 1 and 16 agents. At temperature 0 all modes
+        # are ze. The noise of the soft modes is 0, so that their KL divergence is exact.
+        texts = {"4k": (p4, suf), "book_32k": (p32, suf), "repo_32k": (repo, own + [own[(i + 5) % 16] + x for i, x in enumerate(own)])}
+        auto = lambda m, noise=0.5, width=0: {"spec": m, "width": width, "noise": noise}
+        cell = lambda k, name, n, tag, t, **more: run(f"{name}_c{n}_{tag}_{k}", texts[name][0], texts[name][1][:n], 256 if n == 1 else 128, temperature=t, seed=100 * k + 11, snaps="/tmp/snaps", **more)
+        modes = [("ze_t1", auto("ze")), ("mze_t1", auto("mze")), ("sb_t1", auto("sb:0.35", 0.0)), ("sb60_t1", auto("sb:0.6", 0.0))]
+        write("matrix", [cell(k, name, n, tag, t, **more) for k in range(3) for name in texts for n in (1, 16)
+                         for tag, t, more in [("plain", 0.0, {}), ("ze", 0.0, auto("ze"))] + [(tag, 1.0, x) for tag, x in modes] if t == 0 or name != "book_32k"])
+        # Which head start and how much noise are worth it, and 32 agents.
+        write("sweep", [cell(0, "repo_32k", 16, f"{m}_n{noise}_t1", 1.0, **auto(m, noise)) for m in ("sb:0.35", "sb:0.6", "sb:0.9") for noise in (0.0, 0.25, 0.5)])
+        write("crowd", [cell(k, "repo_32k", 32, tag, t, **more) for k in range(3)
+                        for tag, t, more in [("plain", 0.0, {}), ("ze", 0.0, auto("ze"))] + [(tag, 1.0, x) for tag, x in modes]])
     write("spec_drawn", spec("4k", p4, 1, 0.8, *drawn)[:1] + [host] + spec("4k", p4, 1, 0.8, *drawn) + spec("4k", p4, 16, 0.8, *drawn)
           + spec("usual", p4, 4, 0.7, *few, top_k=40, top_p=0.95, min_p=0.05) + spec("top_p", p4, 4, 1.0, *few, top_p=0.9))
     fill = lambda n: job(op="hidden", name="san_fill", ids=p4[:n], logits=True)
     private = lambda n, agents: run("san_private", p4[:n], suf[:agents], 2, private_kv=True)
-    # Past 128 rows, past 256 keys in the prefix and in a tail, and past 8 agents.
-    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2)])
-    write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2)])
-    write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2)])
+    # Rounds of 8 rows per agent with the drafter, and draws with a filter.
+    rounds = lambda n, agents, new: run("san_rounds", p4[:n], [x[:20] for x in suf[:agents]], new, **guess, temperature=0.8, top_k=40)
+    # Past 128 rows, past 256 keys in the prefix and in a tail, past 8 agents, and a prefix that is long enough for a snapshot.
+    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2), rounds(257, 9, 8), kept("san_snap", p4[:600], 2)])
+    write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
+    write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
     two = [x[:2] for x in suf[:2]]
     # 9 rows reach the kernels for many rows, with blocks of 8 and of 16. 3 rows reach those for few.
-    write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2), run("san_shared5", p4[:3], two, 1)])
+    write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2), run("san_shared5", p4[:3], two, 1), run("san_rounds", p4[:3], two, 2, **guess, temperature=0.8, top_k=40)])
 
 
 def nrmse(ours, ref):
@@ -286,6 +311,44 @@ def shared(out, name="shared"):
     print("shared:", "PASS" if not bad else "FAIL")
 
 
+def apart(out: str) -> None:
+    r = {x["name"]: x for x in lines(f"{out}/apart.jsonl") if x["op"] == "run"}
+    bad = 0
+    for k, x in r.items():
+        if k.startswith("alone"):
+            n, i = k.split("_c")[1].split("_")
+            y = r[f"apart_c{n}"]
+            same = x["tokens"][0] == y["tokens"][int(i)] and x["margins"][0] == y["margins"][int(i)]
+            bad += not same
+            print(f"agent {i} of {n}: tokens and margins equal to the agent alone {same}")
+    print("apart:", "PASS" if r and not bad else "FAIL")
+
+
+def matrix(out: str, name: str = "matrix") -> None:
+    """The median and the range of the repetitions, and whether ze gave the tokens of the plain run at temperature 0."""
+    r = {x["name"]: x for x in lines(f"{out}/{name}.jsonl") if x["op"] == "run"}
+    cells = {}
+    for k, x in r.items():
+        cells.setdefault(k.rsplit("_", 1)[0], []).append(x)
+    bad = 0
+    for k, xs in cells.items():
+        rate = sorted(x["agents"] * len(x["tokens"][0]) * 1e3 / x["decode_ms"] for x in xs)
+        text, _, rest = k.partition("_c")
+        plain = cells.get(f"{text}_c{rest.split('_')[0]}_plain", [])
+        base = sorted(x["agents"] * len(x["tokens"][0]) * 1e3 / x["decode_ms"] for x in plain) or rate
+        made = sum(x["agents"] * len(x["tokens"][0]) for x in xs)
+        text = f"{k:28s} {rate[len(rate) // 2]:6.0f} tok/s ({rate[0]:.0f} to {rate[-1]:.0f}), {rate[len(rate) // 2] / base[len(base) // 2]:.2f} times plain"
+        if "spec" in xs[0]:
+            text += f", {sum(x['kept'] for x in xs)} of {sum(x['guessed'] for x in xs)} guesses kept, {made / (made - sum(x['kept'] for x in xs)):.2f} tokens per agent and round"
+            text += f", {sum(x['nats'] for x in xs) / made:.4f} nats per token" if "nats" in xs[0] else ""
+        if k.endswith("_ze"):
+            same = bool(plain) and all(x["tokens"] == y["tokens"] for x, y in zip(xs, plain))
+            bad += not same
+            text += f", tokens of the plain run: {same}"
+        print(text)
+    print(f"{name}:", "PASS" if cells and not bad else "FAIL")
+
+
 def snap(out):
     r = {x["name"]: x for n in ("snap", "snap_warm", "snap_damaged") for x in lines(f"{out}/{n}.jsonl") if x["op"] == "run"}
     same = lambda a, b, n: r[a]["tokens"][:n] == r[b]["tokens"][:n] and r[a]["margins"][:n] == r[b]["margins"][:n]
@@ -377,4 +440,4 @@ def times(out, *names):
 
 
 if __name__ == "__main__":
-    {"jobs": jobs, "draft_jobs": draft_jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay, "rollback": rollback, "spec": spec, "snap": snap, "times": times}[sys.argv[1]](*sys.argv[2:])
+    {"jobs": jobs, "draft_jobs": draft_jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay, "rollback": rollback, "spec": spec, "snap": snap, "apart": apart, "matrix": matrix, "times": times}[sys.argv[1]](*sys.argv[2:])

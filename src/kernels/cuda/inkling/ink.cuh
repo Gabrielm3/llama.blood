@@ -20,12 +20,12 @@ typedef uint16_t bf16; // the bits of a bfloat16
 
 struct InkStep {
     uint32_t version, n_rows, n_agents, row_capacity;
-    uint32_t phase, flags, prefix_len, max_nodes;
+    uint32_t phase, flags, prefix_len, ring_from; // ring_from: the first position that the drafter's ring of the prefix has
     uint64_t rows_off, agents_off, output_off, reserved;
 };
 struct InkRow { uint32_t agent, pos, prefix_len, tail_before, token, parent, depth, flags; };
 // How an agent draws tokens: argmax of logit * inv_t + the noise of `key` (see gumbel). With inv_t 0 the best token.
-struct InkAgent { uint64_t key; float inv_t; uint32_t pad; };
+struct InkAgent { uint64_t key; float inv_t; uint32_t filters; }; // filters: the host draws from the tokens of ik_top
 // Where the caches and the attention partials start in the arena, and how many positions a cache has per stream. It is
 // a kernel argument, so nothing waits for a read of it.
 struct InkGeo {
@@ -40,14 +40,15 @@ struct InkPack { uint64_t raw, packed; uint32_t rows, row_bytes, kind, pad; };
 // A copy between the prefix caches and a snapshot file of 16 * units bytes (load.cu). The kernel adds up the digests.
 struct InkSnap { uint64_t units, digest[2]; uint32_t n, op; };
 // The two best tokens of a row, the token that its agent draws, and the logits of all three and of the token in the next row
-// of the same agent. While ik_argmax runs, pick_z is the score that the draw is picked by. sum is from ik_top.
+// of the same agent. While ik_argmax runs, pick_z is the score that the draw is picked by. sum is that of exp((logit - top) * inv_t)
+// over all tokens for an agent that draws, or that of exp(logit - 30) from ik_top for one with filters.
 struct InkOut { uint32_t id, id2; float top, top2; uint32_t pick; float pick_z, next_z, sum; };
 static_assert(sizeof(InkStep) == 64 && offsetof(InkStep, rows_off) == 32, "InkStep");
 static_assert(sizeof(InkRow) == 32 && offsetof(InkRow, parent) == 20, "InkRow");
 static_assert(sizeof(InkAgent) == 16 && sizeof(InkGeo) == 104 && sizeof(InkPack) == 32 && sizeof(InkOut) == 32, "InkGeo");
 
 enum { PHASE_DECODE = 0, PHASE_FILL = 1, PHASE_LAST = 2, PHASE_DRAFT = 3 }; // which rows need logits: all, none, the last. 3: a step of the drafter
-enum : uint32_t { PREFIX = 16 };                            // InkRow.agent of a row of the shared prefix
+enum : uint32_t { PREFIX = 64 };                            // InkRow.agent of a row of the shared prefix
 // InkRow.flags: this row goes into the convolution history, at once, or in ik_history when the step has read the history.
 enum : uint32_t { KEEP = 1, KEEP_LATER = 2 };
 
@@ -380,7 +381,7 @@ static __device__ __forceinline__ bf16 *conv_at(const InkGeo &geo, uint8_t *a, u
     return (bf16 *)(a + (shared ? geo.conv_prefix : geo.conv_tail)) + (ring * cap + (pos & (cap - 1))) * CONV_WIDTH;
 }
 
-// The step buffer: InkStep, [RC] InkRow, [16] InkAgent in 1,024 bytes, [RL] InkOut.
+// The step buffer: InkStep, [RC] InkRow, [64] InkAgent, [RL] InkOut.
 constexpr uint64_t S_ROWS = 64, S_AGENTS = S_ROWS + 32 * RC, S_OUT = S_AGENTS + 1024;
 static __device__ __forceinline__ const InkRow *rows_of(const uint8_t *s) { return (const InkRow *)(s + S_ROWS); }
 

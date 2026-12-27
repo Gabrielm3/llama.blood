@@ -4,7 +4,7 @@ namespace bcpp
 /// The model ends its message with this token.
 priv const INK_EOS: u32 = 200006
 
-priv struct InkMade { tokens: Vec<Vec<u32>>, shared: u64, restored: u64, vram: u64, fill_ns: u64, decode_ns: u64, steps: u64, guessed: u64, kept: u64 }
+priv struct InkMade { tokens: Vec<Vec<u32>>, shared: u64, restored: u64, vram: u64, fill_ns: u64, decode_ns: u64, steps: u64, guessed: u64, kept: u64, nats: str }
 
 /// Up to `n` tokens after each prompt. The tokens that all prompts start with run once, and every agent reads them. Agent `a` draws
 /// with the seed of `draw` plus `a`. With `stream`, the text of the first prompt is written as it arrives. With `snaps`, that
@@ -33,7 +33,7 @@ priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u3
         let v: Vec<u32> = [p[i] for i in np..p.len()]
         own.push(v)
     }
-    gr.fill_agents(own, np)?
+    gr.fill_agents([a.to_u32() for a in 0u64..na], own, np)?
     let t1 = std.perf.now_ns()
     let crew = InkCrew.new(np, spec, 0)
     let made: Vec<Vec<u32>> = []
@@ -62,7 +62,7 @@ priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u3
     let t2 = std.perf.now_ns()
     let _saved = store.save(gr, prompts[0][0..np])?
     gr.close()
-    InkMade { tokens: made, shared: np, restored, vram, fill_ns: t1 - t0, decode_ns: t2 - t1, steps: crew.rounds, guessed: crew.guessed, kept: crew.kept }
+    InkMade { tokens: made, shared: np, restored, vram, fill_ns: t1 - t0, decode_ns: t2 - t1, steps: crew.rounds, guessed: crew.guessed, kept: crew.kept, nats: if spec is .Soft(_) { ", \"nats\": ${crew.nats}" } else { "" } }
 }
 
 /// Whether all prompts have the same token at `i`.
@@ -75,7 +75,7 @@ priv fn write_text(text: str) needs { std.sys.Stdio } fails { GpuError } {
     try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" } }
 }
 
-priv const INK_GENERATE: str = "usage: blood_cpp generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort none|minimal|low|medium|high|xhigh|max]] $INK_SPEC_USAGE $SAMPLE_USAGE [--kv-cache-dir DIR] [--json]\n  Greedy unless a sampling flag is given. Then the model's defaults apply (temp 1, all tokens).\n  The drafter is in MODEL_DIR-DFlash2 unless --drafter says otherwise. ze keeps the tokens the same as without --spec, and mze may not."
+priv const INK_GENERATE: str = "usage: blood_cpp generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort none|minimal|low|medium|high|xhigh|max]] $INK_SPEC_USAGE $SAMPLE_USAGE [--kv-cache-dir DIR] [--json]\n  Greedy unless a sampling flag is given. Then the model's defaults apply (temp 1, all tokens).\n  The drafter is in MODEL_DIR-DFlash2 unless --drafter says otherwise. ze keeps the tokens the same as without --spec.\n  mze and sb accept more guesses, so drawn tokens may differ. sb gives guesses a head start of NATS (0 to 2, default 0.35)."
 priv const INK_AGENTS: str = "usage: blood_cpp agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling $INK_SPEC_USAGE $SAMPLE_USAGE [--kv-cache-dir DIR] [--json]"
 
 /// Runs `generate` or `agents`, as `args[0]` says.
@@ -116,9 +116,9 @@ pub fn ink_text(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     } else {
         let text = if given.lookup("--prompt") is .Some(t) { t.clone() } else { read_file(given.get("--file") ?? "")? }
         if chat {
-            let msgs: Vec<InkMsg> = []
-            if given.lookup("--system") is .Some(t) { msgs.push(InkMsg { role: ChatRole.System, text: t.clone() }) }
-            msgs.push(InkMsg { role: ChatRole.User, text })
+            let msgs: Vec<ChatMsg> = []
+            if given.lookup("--system") is .Some(t) { msgs.push(ChatMsg { role: ChatRole.System, text: t.clone() }) }
+            msgs.push(ChatMsg { role: ChatRole.User, text })
             prompts.push(ink_chat_encode(tok, msgs, "", given.get("--effort") ?? "")?)
         } else { prompts.push(tok.encode(text, false)) }
     }
@@ -129,7 +129,7 @@ pub fn ink_text(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
         let ts: str = ""
         for a in 0u64..r.tokens.len() { ts.push("${if a > 0 { ", " } else { "" }}${json_ids(r.tokens[a])}") }
         let head = if many { "" } else { "\"prompt_ids\": ${json_ids(prompts[0])}, " }
-        write_text("{$head\"shared\": ${r.shared}, \"restored\": ${r.restored}, \"tokens\": [$ts], \"fill_ms\": ${ms(r.fill_ns)}, \"decode_ms\": ${ms(r.decode_ns)}, \"steps\": ${r.steps}, \"guessed\": ${r.guessed}, \"kept\": ${r.kept}, \"vram_bytes\": ${r.vram}}\n")?
+        write_text("{$head\"shared\": ${r.shared}, \"restored\": ${r.restored}, \"tokens\": [$ts], \"fill_ms\": ${ms(r.fill_ns)}, \"decode_ms\": ${ms(r.decode_ns)}, \"steps\": ${r.steps}, \"guessed\": ${r.guessed}, \"kept\": ${r.kept}${r.nats}, \"vram_bytes\": ${r.vram}}\n")?
     } else if many {
         for a in 0u64..r.tokens.len() {
             let dec = Utf8Decoder.new()

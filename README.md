@@ -11,7 +11,7 @@ Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API se
   <img src="https://img.shields.io/badge/Blood-0.0.22-E81728?style=flat-square" alt="Blood 0.0.22">
   <img src="https://img.shields.io/badge/Apple_Silicon-Metal-111111?style=flat-square" alt="Apple Silicon Metal">
   <img src="https://img.shields.io/badge/NVIDIA-CUDA-111111?style=flat-square" alt="NVIDIA CUDA">
-  <img src="https://img.shields.io/badge/CLI_binary-685_KB-E81728?style=flat-square" alt="685 KB CLI binary">
+  <img src="https://img.shields.io/badge/CLI_binary-1.3_MB-E81728?style=flat-square" alt="1.3 MB CLI binary">
   <img src="https://img.shields.io/badge/network-zero_.Net_cap-111111?style=flat-square" alt="Zero network capability">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue?style=flat-square" alt="MIT License"></a>
 </p>
@@ -35,7 +35,7 @@ Reads GGUF files · A CLI with no network code · An OpenAI and Anthropic API se
 
 **`llama.blood`** is an LLM inference engine written in [Blood `0.0.22`](https://github.com/anomalyco/blood), with its own Metal and CUDA kernels. It is built to run up to **16 agents that share one long prompt**: one GPU thread group handles up to 8 agents, so 1 to 8 agents read the shared KV cache (the model's memory of the prompt) **once per step**, and 9 to 16 agents read it twice.
 
-- **Two small binaries:** on macOS, the CLI is 685 KB (`701,366` bytes) with its Metal shaders inside, and the server is 1.5 MB.
+- **Two small binaries:** on macOS, the CLI is 1.3 MB (`1,331,718` bytes) with its Metal shaders inside, and the server is 2.0 MB.
 - **Unmodified GGUF files** from Hugging Face: Llama 3.2, Llama 3.1, and Qwen3, with `Q4_0`, `Q4_1`, `Q4_K`, `Q6_K`, `Q8_0`, `F16`, and `BF16` weights.
 - **A CLI with no network code:** `src/package.blood` leaves out the `.Net` capability, so the Blood compiler rejects network calls in the CLI's Blood code. It does declare `.Process`, for Ctrl-C handling, and the native GPU bridges (Objective-C and C) are outside Blood's capability checker. So `tests/check_seal.sh` also scans the compiled binary: 0 network symbols in `blood_cpp`, and 6 in `llama-blood-server`, which needs them.
 - **Checked against references:** every kernel is compared with NumPy, and greedy tokens with `llama-server b13707`. See [Verification](#verification).
@@ -280,6 +280,55 @@ Each restored run starts a new server process. The files are still in the memory
 
 ---
 
+## Inkling 2 Mini on CUDA
+
+`llama.blood` also runs [Inkling 2 Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) from its original files, with 4-bit weights and 163,840 positions, on one NVIDIA RTX PRO 6000 or H100. Its kernels are in `src/kernels/cuda/inkling/`. It does not run on Metal.
+
+```sh
+BC_INK=1 BC_ARCHS=120a bash tools/build_cuda.sh   # BC_ARCHS=90 for the H100
+blood pkg fetch
+blood build llama_blood_server.main --release -o llama-blood-server
+
+# models/Inkling-2-Mini has the files of the model, and models/Inkling-2-Mini-DFlash2 those of the drafter
+./llama-blood-server models/Inkling-2-Mini --ctx 65536 --agents 16 --spec dflash2 --kv-cache-dir ~/.cache/llama-blood-kv
+```
+
+With `--spec dflash2`, a small second model guesses up to 7 tokens per agent, and the big model checks them in one step. `--ze-mode` says which guesses stay:
+
+| `--ze-mode` | What it keeps | Tokens |
+|---|---|---|
+| `ze` (default) | Guesses that equal what the model draws at that position | The same as without guesses, at every temperature |
+| `mze` | Also guesses that the model likes at least as much as its own draw | May differ when the temperature is above 0 |
+| `sb` or `sb:NATS` | Also guesses that come close to the draw. `NATS` (0 to 2, default 0.35) says how close | May differ when the temperature is above 0. The CLI reports by how much the distribution moved |
+
+**16 and 32 coding agents over HTTP on the RTX PRO 6000.** All agents share one repository of 32,700 tokens, and each writes 512 tokens (`bench/ink_http.py`). The rate counts all tokens from the first request to the last token, with the prompt already in the cache. Each cell is the median of 3 rounds.
+
+| Server | Agents | Temperature 0 | Temperature 1 | First token |
+|---|---:|---:|---:|---:|
+| vLLM, same weights | 16 | 670 tok/s, best 687 | | |
+| `llama.blood` | 16 | 904 tok/s | 905 tok/s | 192 ms |
+| `llama.blood --spec dflash2` | 16 | **1,357 tok/s** | 1,244 tok/s | 176 ms |
+| `llama.blood --spec dflash2 --ze-mode mze` | 16 | | **1,395 tok/s** | 191 ms |
+| `llama.blood` | 32 | 1,340 tok/s | 1,337 tok/s | 341 ms |
+| `llama.blood --spec dflash2` | 32 | **1,873 tok/s** | 1,722 tok/s | 395 ms |
+
+vLLM ran without a drafter. It accepted none of the guesses of this drafter, and it did not start within 7 minutes with its own. So the fair comparison is 904 against 687 tok/s, or 924 against 806 when the clock starts at the first token.
+
+**The engine alone, after the same repository**, 128 tokens per agent (256 for 1 agent) at temperature 0, median of 3 runs:
+
+| Agents | RTX PRO 6000 | RTX PRO 6000, `ze` | H100 | H100, `ze` |
+|---:|---:|---:|---:|---:|
+| 1 | 158 tok/s | 234 tok/s | 145 tok/s | 301 tok/s |
+| 16 | 1,026 tok/s | 1,442 tok/s | 1,351 tok/s | 1,550 tok/s |
+| 32 | 1,552 tok/s | 2,183 tok/s | 2,060 tok/s | 2,213 tok/s |
+
+- Guesses pay off on code and on text that repeats. On a book of 32K tokens, 16 agents gain 4% on the RTX PRO 6000 and lose 11% on the H100.
+- Reading a new prompt of 32K tokens takes 2.1 s on the RTX PRO 6000 and 3.6 s on the H100. vLLM takes 2.8 s on the RTX PRO 6000.
+- With `--kv-cache-dir`, 16 agents get their first token after 164 ms in a new process, instead of 2.2 s. The file was probably still in the memory cache of the system. One file of a 32K prompt has 1.2 GB.
+- `--ctx` is 65,536 and `--tail` 8,192 unless you set them. All agents of one server share one prompt at a time, as with the other models.
+
+---
+
 ## Verification
 
 | Check | Metal (M4) | CUDA |
@@ -388,7 +437,7 @@ Any API key works. [Use it from your tools](#use-it-from-your-tools) has the set
 | `POST /v1/messages/count_tokens` | Prompt size in tokens |
 | `GET /v1/models`, `GET /health` | The loaded model, and the number of running and waiting requests |
 
-Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
+Flags: `--ctx 8192` (longest prompt), `--tail 1024` (private tokens per request), `--agents 16` (requests that run at once, up to 32 for Inkling 2), `--chat-template`, `--no-think`, `--allow-origin URL`, and `--kv-cache-dir DIR` with `--kv-cache-size GB` (below).
 
 **How requests share the GPU.** Requests that arrive within 5 ms of each other and start with the same tokens run together, and read the shared part together, up to 8 requests per read. A later request joins them when it starts with the same shared part and has at most 256 tokens after it. Every other request waits for the running group to end. Two cases to know:
 

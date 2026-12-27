@@ -149,6 +149,9 @@ priv fn InkSnaps.find(st: InkSnaps, ids: [u32]) -> Option<u64> {
     best
 }
 
+/// Tokens of the longest snapshot that `ids` starts with.
+pub fn InkSnaps.longest(st: InkSnaps, ids: [u32]) -> u64 { if st.find(ids) is .Some(i) { st.files[i].n } else { 0 } }
+
 priv fn InkSnaps.forget(mut st: InkSnaps, i: u64) needs { std.sys.Fs } {
     std.sys.Fs.remove(st.files[i].path) ?? ()
     let _ = try st.files.remove(i)

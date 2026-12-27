@@ -13,10 +13,11 @@ namespace bcpp
 @derive(Copy)
 pub struct InkLane { pub agent: u32, pub token: u32, pub pos: u64, pub room: u64 }
 
-/// How rounds guess: not at all, so that the tokens stay those of the model, or `Lax`, which also keeps a guess that the model
-/// likes at least as much as its own draw. Lax shifts the distribution to likelier tokens, and changes nothing at temperature 0.
+/// How rounds guess: not at all, so that the tokens stay those of the model, `Lax`, which also keeps a guess that the model likes
+/// at least as much as its own draw, or `Soft`, which gives a guess a head start of at least that many nats over the draw (see
+/// `head_starts`). Lax and Soft shift the distribution to the drafter's tokens, and change nothing at temperature 0.
 @derive(Copy)
-pub enum InkSpec { Off, Exact, Lax }
+pub enum InkSpec { Off, Exact, Lax, Soft(f32) }
 
 /// What a round costs and what guesses are worth, measured while it runs. With these it checks as many guesses as pay off.
 pub struct InkPace {
@@ -83,11 +84,12 @@ pub fn InkPace.choose(p: InkPace, guesses: [Vec<InkGuess>], most: [u64]) -> Vec<
             worth.push((chance, a))
         }
     }
+    // A step has room for this many guesses at the most.
     worth.sort_by({ x, y => if x.0 > y.0 { .Less } else if x.0 < y.0 { .Greater } else { .Equal } })
     let made = guesses.len().to_f64()
     let best = made / (p.draft + p.step_ms(guesses.len()))
     let take: u64 = 0
-    for i in 0u64..worth.len() {
+    for i in 0u64..std.num.min(worth.len(), INK_FEW - guesses.len()) {
         made += worth[i].0
         let rate = made / (p.draft + p.step_ms(guesses.len() + i + 1))
         if rate > best {
@@ -107,7 +109,7 @@ pub struct InkCrew {
     pub spec: InkSpec
     /// Rows per lane in a round, or 0 to choose by `pace`.
     pub width: u64
-    /// Times the noise of a lane when it guesses.
+    /// Times the noise of a lane when it guesses. It is 0 for `Soft`, so that `nats` is exact.
     pub noise: f32
     pub pace: InkPace
     pub rounds: u64
@@ -115,18 +117,49 @@ pub struct InkCrew {
     pub guessed: u64
     pub kept: u64
     pub draft_ns: u64
+    /// With `Soft`: the KL divergence of the tokens so far from the model's own distribution. This is exact when `noise` is 0. A
+    /// drafter that knows the noise of the draw makes guesses that this does not count.
+    pub nats: f64
 }
 
 pub fn InkCrew.new(prefix_len: u64, spec: InkSpec, width: u64) -> InkCrew {
-    InkCrew { lanes: [], prefix_len, spec, width, noise: 0.5f32, pace: InkPace.new(prefix_len), rounds: 0, guessed: 0, kept: 0, draft_ns: 0 }
+    let noise = if spec is .Soft(_) { 0.0f32 } else { 0.5f32 }
+    InkCrew { lanes: [], prefix_len, spec, width, noise, pace: InkPace.new(prefix_len), rounds: 0, guessed: 0, kept: 0, draft_ns: 0, nats: 0.0 }
 }
 
-/// The tokens that stay of `guess`, and one more of the model. `out` has one more row than there are guesses.
-pub fn ink_accept(out: [InkOut], guess: [u32], lax: bool) -> Vec<InkOut> {
+/// The head starts, in nats, of the first `n` tokens in the rows after `out`, by the Soft-Bellman rule of samedice-sglang (patch
+/// 0012, Apache-2.0). Of all rules that shift the distribution equally far, this one keeps the most tokens: a guess gets `theta`
+/// for itself, and more when the guesses after it are likely to stay too. `worth` is the expected value of the rest of the block.
+pub fn head_starts(out: [InkOut], n: u64, theta: f64) -> Vec<f64> {
+    let start: Vec<f64> = Vec.filled(n, 0.0)
+    let worth = 1.0f64
+    for back in 0u64..n {
+        let i = n - 1 - back
+        start[i] = theta + std.f64.ln(worth)
+        worth = 1.0 + out[i].p * (std.f64.exp(theta) * worth - 1.0)
+    }
+    start
+}
+
+/// The KL divergence of one draw in which a token with chance `p` has a head start of `start` nats, from the draw without it.
+pub fn ink_nats(p: f64, start: f64) -> f64 {
+    let grown = p * std.f64.exp(start)
+    let all = 1.0 - p + grown
+    start * grown / all - std.f64.ln(all)
+}
+
+/// The tokens that stay of some guesses, with one more of the model, and the KL divergence of `Soft` for them.
+pub struct InkKept { pub made: Vec<InkOut>, pub nats: f64 }
+
+/// Which tokens of `guess` stay. `out` has one more row than there are guesses.
+pub fn ink_accept(out: [InkOut], guess: [u32], spec: InkSpec) -> InkKept {
+    let start: Vec<f64> = if spec is .Soft(theta) { head_starts(out, guess.len(), theta.to_f64()) } else { Vec.filled(guess.len(), 0.0) }
     let made: Vec<InkOut> = []
+    let nats = 0.0f64
     for i in 0u64..out.len() {
         let o = out[i]
-        let more = i < guess.len() && (o.pick == guess[i] || (lax && o.next_z >= o.pick_z))
+        let more = i < guess.len() && (o.pick == guess[i] || (spec is .Lax && o.next_z >= o.pick_z) || (start[i] > 0.0 && o.behind <= start[i]))
+        if i < guess.len() { nats += ink_nats(o.p, start[i]) }
         if more {
             o.pick = guess[i]
             o.pick_z = o.next_z
@@ -134,18 +167,23 @@ pub fn ink_accept(out: [InkOut], guess: [u32], lax: bool) -> Vec<InkOut> {
         made.push(o)
         if !more { break }
     }
-    made
+    InkKept { made, nats }
 }
 
-/// The value of `--ze-mode`: `ze`, `mze`, or empty for no guesses.
+/// The value of `--ze-mode`: `ze`, `mze`, `sb` or `sb:NATS`, or empty for no guesses.
 pub fn ink_spec(name: str) -> InkSpec fails { GpuError } {
     if name == "" { return .Off }
     if name == "ze" { return .Exact }
     if name == "mze" { return .Lax }
-    fail GpuError { message: "unknown mode $name, want ze or mze" }
+    if name == "sb" { return .Soft(0.35f32) }
+    if name.starts_with("sb:") {
+        let theta = std.num.parse_f32(name[3..name.len()]) catch { _ => -1.0f32 }
+        if theta >= 0.0f32 && theta <= 2.0f32 { return .Soft(theta) }
+    }
+    fail GpuError { message: "unknown mode $name, want ze, mze, sb, or sb:NATS with 0 to 2 nats" }
 }
 
-pub const INK_SPEC_USAGE: str = "[--spec dflash2 [--drafter DIR] [--ze-mode ze|mze]]"
+pub const INK_SPEC_USAGE: str = "[--spec dflash2 [--drafter DIR] [--ze-mode ze|mze|sb[:NATS]]]"
 
 /// What `--spec`, `--drafter`, and `--ze-mode` ask for: how to guess, and the directory of the drafter, empty without guesses. The
 /// drafter's place is next to the model unless `drafter` says otherwise.
@@ -177,12 +215,14 @@ pub fn InkCrew.round(mut c: InkCrew, mut gr: InkGraph) -> Vec<Vec<InkOut>> needs
         return c.check(mut gr, none)?
     }
     let t0 = std.perf.now_ns()
-    let guesses = gr.draft(live, c.prefix_len, c.noise)?
+    let guesses: Vec<Vec<InkGuess>> = []
+    let at_once = INK_FEW / INK_BLOCK
+    for i in 0u64..(live.len() + at_once - 1) / at_once { guesses.append_cloned(gr.draft(live[i * at_once..std.num.min(live.len(), (i + 1) * at_once)], c.prefix_len, c.noise)?) }
     let t1 = std.perf.now_ns()
     c.draft_ns += t1 - t0
     let ms = (t1 - t0).to_f64() / 1e6
     c.pace.draft += (std.num.min(ms, 2.0 * c.pace.draft) - c.pace.draft) * 0.1
-    let most: Vec<u64> = [std.num.min(l.room - 1, if auto { INK_BLOCK - 1 } else { c.width - 1 }) for l in live]
+    let most: Vec<u64> = [std.num.min(l.room - 1, if auto { INK_BLOCK - 1 } else { std.num.min(c.width, INK_FEW / live.len()) - 1 }) for l in live]
     let take = if auto { c.pace.choose(guesses, most) } else { most }
     let ask: Vec<Vec<u32>> = []
     let at: u64 = 0
@@ -246,7 +286,9 @@ pub fn InkCrew.check(mut c: InkCrew, mut gr: InkGraph, guesses: [Vec<u32>]) -> V
         let got: Vec<InkOut> = []
         if c.lanes[a].room > 0 {
             let n = if guesses.len() > 0 { guesses[a].len() } else { 0 }
-            got = ink_accept(out[at..at + n + 1], if n > 0 { guesses[a] } else { empty }, c.spec is .Lax)
+            let kept = ink_accept(out[at..at + n + 1], if n > 0 { guesses[a] } else { empty }, c.spec)
+            c.nats += kept.nats
+            got = kept.made
             at += n + 1
             got.truncate(std.num.min(got.len(), c.lanes[a].room))
             c.guessed += n

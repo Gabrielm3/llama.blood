@@ -8,7 +8,10 @@
   modal run bench/modal_inkling.py::sh --cmd CMD  any command on the source tree, no GPU
   modal run bench/modal_inkling.py::reference --stages probe,oracle,baseline     the vLLM image, on the GPU
   modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,replay,text,llama,vram     our build and llama.cpp, on the GPU
-  modal run bench/modal_inkling.py::build_memcheck                               the same kernels for the H100, no GPU
+                                                Also matrix and crowd (speculation, 1 to 32 agents), agents:MODE and agents32:MODE (over HTTP),
+                                                replies:MODE and niah:MODE (quality), with a MODE of SPEC
+  modal run bench/modal_inkling.py::questions --cmd prompts   the prompts of the quality checks. --cmd ze:vllm_plain scores replies. No GPU
+  modal run bench/modal_inkling.py::build_h100                                   the same for the H100, no GPU. ours, reference, and check take --h100
   modal run bench/modal_inkling.py::memcheck                                     compute-sanitizer, on an H100
   modal run bench/modal_inkling.py::check --modes trace,teacher,greedy,shared    compares the results with the reference, no GPU
 
@@ -18,6 +21,7 @@ job prints its seconds. Add them to GPU_BUDGET_LOG.md.
 import json
 import re
 import subprocess
+import sys
 import time
 
 import modal
@@ -29,15 +33,26 @@ LLAMA_TAG = "b13707"
 LLAMA_COMMIT = "6db905fd7330a1684474c418282effaf8f418a6a"
 # The nightly image just before vLLM commit 99bbe6c20f, the reference that notes/architecture.md reads.
 # None of the 18 commits between them touches vllm/models/inkling2.
+VERIFY_COMMIT = "94fd95b6812bf679ceef2678fb63895b7d6784dd"
 VLLM_IMAGE = "vllm/vllm-openai:nightly-20a55dfe0f4bf30a7a519990d9515922264f5772@sha256:85c83fc9cd95fbf87be576d9a1871fed9446eaeb749330a839076acd8cb4ea0e"
 GGUF = "Inkling-2-Mini-UD-Q4_K_XL.gguf"
 GGUF_URL = "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Mainline_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file"
 GPU = "RTX-PRO-6000"
 USD_PER_S = 0.00103
+H100_USD_PER_S = 0.00129
 MODEL = "/vol/models/Inkling-2-Mini"
 DRAFTER = "/vol/models/Inkling-2-Mini-DFlash2"
-WITH_DRAFTER = ("rollback", "taps", "draft", "spec", "spec_drawn")
-LIMIT = {"rollback": 90, "spec": 150, "spec_drawn": 120, "times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
+WITH_DRAFTER = ("matrix", "sweep", "crowd", "rollback", "taps", "draft", "spec", "spec_drawn", "headline", "headline_times")
+LIMIT = {"matrix": 300, "crowd": 150, "rollback": 90, "spec": 150, "spec_drawn": 120, "headline": 150, "headline_times": 60, "times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
+HTTP = "mkdir -p /tmp/http && cp /results/bin/*.py /tmp/http/ && timeout {} python3 /tmp/http/ink_http.py {} {}/{}.json m {}"
+SPEC = {"plain": "", "ze": "--spec dflash2", "mze": "--spec dflash2 --ze-mode mze", "sb": "--spec dflash2 --ze-mode sb", "sb60": "--spec dflash2 --ze-mode sb:0.6"}
+# vLLM with room for 16 agents on a prompt of 32K: alone, with the drafter of the checkpoint as in the recipe of vLLM, with fewer
+# guesses for many requests, and with our drafter, of which it accepts no guess. Double braces, because the client fills in {port}.
+VLLM = (f"vllm serve {MODEL} --port {{port}} --served-model-name m --max-model-len 40960 --max-num-seqs 16 --max-num-batched-tokens 40960"
+        " --gpu-memory-utilization 0.85 --limit-mm-per-prompt.image 0 --seed 0")
+DSPARK = '{{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"'
+VLLM_SPEC = {"plain": "", "dspark": f" --speculative-config '{DSPARK}}}}}'", "dspark3": f" --speculative-config '{DSPARK},\"num_speculative_tokens_per_batch_size\":[[1,2,7],[3,32,3]]}}}}'",
+             "dflash2": f" --speculative-config.method dflash --speculative-config.model {DRAFTER} --speculative-config.num_speculative_tokens 7"}
 # llama.cpp on the same card: one stream and 4, 8, and 16 streams that share a prefix.
 LLAMA_BENCH = (f"cp /results/gguf/{GGUF} /tmp/m.gguf && nvidia-smi --query-gpu=memory.used --format=csv,noheader"
                " && /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 4096 -ntg 128 -npl 1,1,4,8,16 -pps -kvu --output-format jsonl | tee /results/ours/llama_4k.jsonl"
@@ -57,6 +72,14 @@ def build_llama():
         shell=True, check=True)
 
 
+def build_llama_h100():
+    subprocess.run(
+        "cmake -S /llama -B /llama/build -DGGML_CUDA=ON -DCMAKE_CUDA_ARCHITECTURES=90 -DGGML_NATIVE=OFF"
+        " -DCMAKE_BUILD_TYPE=Release -DCMAKE_EXE_LINKER_FLAGS=-Wl,--allow-shlib-undefined"
+        " && cmake --build /llama/build -j 32 --target llama-batched-bench",
+        shell=True, check=True)
+
+
 base = (
     modal.Image.from_registry(
         f"nvidia/cuda:{CUDA_TAG}",
@@ -73,14 +96,19 @@ base = (
         " && ln -s /opt/blood/blood /opt/blood/blood-dev /usr/local/bin/ && blood --version",
     )
 )
-llama = base.run_commands(
+llama_source = base.run_commands(
     f"git clone --depth 1 -b {LLAMA_TAG} https://github.com/ggml-org/llama.cpp /llama"
     f" && test \"$(git -C /llama rev-parse HEAD)\" = {LLAMA_COMMIT}",
-).run_function(build_llama, cpu=32, memory=65536, timeout=1800)
+)
+llama_h100 = llama_source.run_function(build_llama_h100, cpu=32, memory=65536, timeout=1800)
+llama = llama_source.run_function(build_llama, cpu=32, memory=65536, timeout=1800).run_commands(
+    f"git clone https://github.com/thinking-machines-lab/inkling-verify /verify && git -C /verify checkout -q {VERIFY_COMMIT}"
+    " && apt-get install -y --no-install-recommends python3-venv && python3 -m venv /verify/venv && /verify/venv/bin/pip install -q -r /verify/requirements.txt",
+)
 
 # The source tree as a mount, so an edit does not rebuild an image.
 dev = base
-for d in ("src", "gate0", "gate1", "server", "tests", "tools"):
+for d in ("src", "gate0", "gate1", "server", "tests", "tools", "bench"):
     dev = dev.add_local_dir(d, f"/src/{d}", ignore=["**/__pycache__", "fixtures", "**/kernels_fatbin.h", "**/kernels.fatbin"])
 for f in ("workspace.blood", "package.lock"):
     dev = dev.add_local_file(f, f"/src/{f}")
@@ -116,6 +144,11 @@ def warm_llama():
     run("/llama/build/bin/llama-batched-bench --help | head -3; compute-sanitizer --version")
 
 
+@app.function(image=llama_h100, timeout=600)
+def warm_llama_h100():
+    run("/llama/build/bin/llama-batched-bench --help | head -3")
+
+
 @app.function(image=vllm, timeout=600, cpu=4, volumes=VOLUMES)
 def warm_vllm():
     run(f"cd /tmp && CUDA_VISIBLE_DEVICES= python /ink/ink_oracle.py dry {MODEL} /results/cases.json /tmp/dry 2>&1", 0, "dry: PASS")
@@ -144,9 +177,9 @@ def l2():
 
 
 @app.function(image=dev, timeout=600, cpu=8, volumes=VOLUMES)
-def kernels(sass: str = "", times: bool = False):
+def kernels(sass: str = "", times: bool = False, arch: str = "120a"):
     """Compiles the Inkling kernels and prints the registers, shared memory, and spills of each, or the machine code of one."""
-    run("cd /src/src/kernels/cuda && mkdir -p /results/bin && for f in attn dense moe state load draft; do (nvcc -O3 -std=c++17 -Werror all-warnings -I. -gencode arch=compute_120a,code=sm_120a"
+    run(f"cd /src/src/kernels/cuda && mkdir -p /results/bin && for f in attn dense moe state load draft; do (nvcc -O3 -std=c++17 -Werror all-warnings -I. -gencode arch=compute_{arch},code=sm_{arch}"
         f" {'-DIK_TIMES' if times else ''}"
         " -cubin -Xptxas -v -o /tmp/$f.cubin inkling/$f.cu > /tmp/$f.log 2>&1; echo $? > /tmp/$f.exit) & done; wait; cat /tmp/*.log | grep -E 'error|warning|Compiling|Used|spill'; cat /tmp/*.exit | sort -u | grep -qx 0 && [ $(sort -u /tmp/*.exit | wc -l) = 1 ]")
     # Each quarter of an SM has 512 registers per lane of a warp, and a warp gets them in groups of 8.
@@ -158,7 +191,7 @@ def kernels(sass: str = "", times: bool = False):
     # ptxas 12.9 can drop the upper half of a constant above 4 GiB that it adds to an address (github.com/NVIDIA/nccl/issues/2445).
     code = subprocess.run("for f in /tmp/*.cubin; do cuobjdump -sass $f; done", shell=True, capture_output=True, text=True).stdout
     bad = [f.split()[0] for f in code.split("Function : ")[1:] if re.search(r"IADD3 R\d+, PT, PT, R\d+(\.reuse)?, -0x80000000, RZ", f)]
-    if bad or "Function : ik_d_keep" not in code:
+    if (bad and arch == "120a") or "Function : ik_d_keep" not in code:
         raise RuntimeError(f"addresses without their upper half: {bad}")
     if sass:
         run(f"for f in /tmp/*.cubin; do cuobjdump -sass -fun {sass} $f 2>/dev/null; done | grep -E '^ +/\\*[0-9a-f]+\\*/' | sed -E 's/^ +//; s,/\\* 0x.*,,'")
@@ -172,28 +205,77 @@ def sh(cmd: str):
 @app.function(image=dev, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
 def build(times: bool = False):
     run(f"cd /src && blood pkg fetch && BC_INK=1 BC_INK_TIMES={'1' if times else ''} BC_ARCHS=120a bash tools/build_cuda.sh && blood build bcpp.main --release -o blood_cpp"
-        f" && ./blood_cpp --version && mkdir -p /results/bin /results/jobs && cp blood_cpp /results/bin/blood_cpp{'_times' if times else ''} && bash tests/check_seal.sh", 0, "seal ok")
+        f" && blood build llama_blood_server.main --release -o llama-blood-server && ./blood_cpp --version && mkdir -p /results/bin /results/jobs && cp blood_cpp /results/bin/blood_cpp{'_times' if times else ''} && bash tests/check_seal.sh", 0, "seal ok")
+    if not times:
+        run("cp /src/llama-blood-server /src/bench/ink_http.py /src/bench/http_bench.py /results/bin/")
     run("python3 -I /src/tests/ink_check.py jobs /results/cases.json /results/jobs && sha256sum /results/bin/blood_cpp*")
     results.commit()
 
 
-@app.function(image=base, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
-def compare(script: str, modes: list[str]):
-    open("/tmp/ink_check.py", "w").write(script)
-    for m in modes:
-        if m.startswith("times:"):
-            run(f"python3 -I /tmp/ink_check.py times /results/ours {m[6:].replace(':', ' ')}")
-            continue
-        args = {"trace": "/results/oracle /results/ours", "teacher": f"/results/oracle /results/ours {MODEL} /results/cases.json", "greedy": "/results/oracle /results/ours",
-                "sublayers": "/results/oracle /results/ours sublayers", "rest": "/results/oracle /results/ours rest", "inject": "/results/oracle /results/inject"}
-        run(f"python3 -I /tmp/ink_check.py {'trace' if m in ('sublayers', 'rest') else m} {args.get(m, '/results/ours')}")
+@app.function(image=dev, timeout=600, cpu=8, volumes=VOLUMES)
+def prompt():
+    """The shared prompt of the benchmark with coding agents: source files of this repository, cut after a line near 32,700 tokens."""
+    files = sorted(subprocess.run("ls /src/src/*.blood /src/server/*.blood | grep -v -e _tests -e unicode", shell=True, capture_output=True, text=True).stdout.split())
+    text = "You are a coding agent. You work in the repository below, and answer the question of the user about it.\n\n"
+    text += "\n".join(f"=== {f[5:]} ===\n{open(f, encoding='utf-8').read()}" for f in files)
+    lines, low, high = text.splitlines(keepends=True), 0, len(text.splitlines())
+    subprocess.run("mkdir -p /results/headline && cp /results/bin/blood_cpp /tmp/ && chmod +x /tmp/blood_cpp", shell=True, check=True)
+
+    def tokens(n: int) -> int:
+        open("/tmp/t.txt", "w", encoding="utf-8").write("".join(lines[:n]))
+        out = subprocess.run(["/tmp/blood_cpp", "tokenize", MODEL, "/tmp/t.txt", "--inkling"], capture_output=True, text=True, check=True).stdout
+        return out.count(",") + 1
+    while high - low > 1:
+        mid = (low + high) // 2
+        low, high = (mid, high) if tokens(mid) <= 32700 else (low, mid)
+    print(tokens(low), "tokens,", low, "lines")
+    run("cp /tmp/t.txt /results/headline/repo_32k.txt && sha256sum /results/headline/repo_32k.txt")
+    # The prompts of the 16 agents as token IDs, for jobs without a server.
+    sys.path.insert(0, "/src/bench")
+    from ink_http import QUESTIONS
+    message = lambda role, content: {"role": role, "content": content, "thinking": "", "name": "", "calls": []}
+    chats = [{"messages": [message("system", "".join(lines[:low])), message("user", q)], "tools": "", "effort": ""} for q in QUESTIONS]
+    json.dump(chats, open("/tmp/chats.json", "w"))
+    run(f"/tmp/blood_cpp tokenize {MODEL} /tmp/chats.json --inkling --chats | sed -e '1s/^/[/' -e '$!s/$/,/' -e '$s/$/]/' > /results/headline/ids.json"
+        " && python3 -c 'import json; x = json.load(open(\"/results/headline/ids.json\")); print([len(y) for y in x])'")
+    results.commit()
+
+
+@app.function(image=llama, timeout=900, cpu=8, volumes=VOLUMES)
+def quality(cmd: str, script: str):
+    """prompts: the prompts of the quality checks. score NAME...: the scores of the replies."""
+    open("/tmp/ink_quality.py", "w").write(script)
+    if cmd == "prompts":
+        run("mkdir -p /results/quality && python3 -I /tmp/ink_quality.py prompts /results/quality/prompts.json", 0, "prompts: PASS")
+        run(f"cd /verify && venv/bin/python -m inkling_verify.benchmarks.niah prepare --data-dir /results/quality/niah_data --tokenizer {MODEL} --context-lengths 4096 32768 65536 131072 --depths 0 25 50 75 100 --samples-per-cell 3")
+    else:
+        files = " ".join(f"/results/ours/replies_{x}.json" for x in cmd.split(":"))
+        run(f"cp /results/bin/blood_cpp /tmp/ && chmod +x /tmp/blood_cpp && python3 -I /tmp/ink_quality.py score /results/quality/prompts.json /tmp/blood_cpp {MODEL} {files}")
     results.commit()
 
 
 @app.local_entrypoint()
-def check(modes: str = "trace,teacher,greedy"):
+def questions(cmd: str = "prompts"):
+    quality.remote(cmd, open("tests/ink_quality.py").read())
+
+
+@app.function(image=base, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
+def compare(script: str, modes: list[str], out: str):
+    open("/tmp/ink_check.py", "w").write(script)
+    for m in modes:
+        if m.startswith("times:"):
+            run(f"python3 -I /tmp/ink_check.py times {out} {m[6:].replace(':', ' ')}")
+            continue
+        args = {"trace": f"/results/oracle {out}", "teacher": f"/results/oracle {out} {MODEL} /results/cases.json", "greedy": f"/results/oracle {out}",
+                "sublayers": f"/results/oracle {out} sublayers", "rest": f"/results/oracle {out} rest", "inject": "/results/oracle /results/inject"}
+        run(f"python3 -I /tmp/ink_check.py {'trace' if m in ('sublayers', 'rest') else m} {args.get(m, out)}")
+    results.commit()
+
+
+@app.local_entrypoint()
+def check(modes: str = "trace,teacher,greedy", h100: bool = False):
     script = open("tests/ink_check.py").read()
-    list(compare.starmap([(script, [m]) for m in modes.split(",")]))
+    list(compare.starmap([(script, [m], "/results/ours" + "_h100" * h100) for m in modes.split(",")]))
 
 
 @app.local_entrypoint()
@@ -217,34 +299,52 @@ def inventory():
     results.commit()
 
 
-@app.function(image=vllm, gpu=GPU, cpu=8, memory=65536, timeout=900, max_containers=1, scaledown_window=2, volumes=VOLUMES)
-def reference_gpu(stages: list[str]) -> float:
+def reference_work(stages: list[str], tag: str, usd_per_s: float) -> float:
+    out = f"/results/ours{tag}"
     t = time.monotonic()
     run("nvidia-smi --query-gpu=name,driver_version,memory.total,clocks.max.sm,clocks.max.mem,power.limit,pcie.link.gen.max --format=csv")
     try:
         for s in stages:
-            if s == "probe":
+            kind, _, name = s.partition(":")
+            if kind == "agents":
+                run(HTTP.format(420, "agents", out, f"agents_vllm_{name}", f"/results/headline/repo_32k.txt 16 {'0' if name == 'plain' else '0,1'} 3 0 {VLLM}{VLLM_SPEC[name]}"))
+            elif kind == "replies":
+                run(HTTP.format(600, "replies", out, f"replies_vllm_{name}", f"/results/quality/prompts.json 16 {VLLM}{VLLM_SPEC[name]}"), 0, "replies: PASS")
+            elif s == "probe":
                 run("cp /results/bin/ink_probe /tmp/p && chmod +x /tmp/p && /tmp/p | tee /results/probe.json")
             else:
                 run(f"cd /tmp && python /ink/ink_oracle.py {s} {MODEL} /results/cases.json /results/oracle 2>&1 | grep --line-buffered -v '^$'; exit ${{PIPESTATUS[0]}}", 0, f"{s}: PASS")
     finally:
         spent = time.monotonic() - t
-        print(f"GPU seconds: {spent:.0f}, about ${spent * USD_PER_S:.2f}", flush=True)
+        print(f"GPU seconds: {spent:.0f}, about ${spent * usd_per_s:.2f}", flush=True)
         results.commit()
     return spent
 
 
+@app.function(image=vllm, gpu=GPU, cpu=8, memory=65536, timeout=900, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def reference_gpu(stages: list[str]) -> float:
+    return reference_work(stages, "", USD_PER_S)
+
+
+@app.function(image=vllm, gpu="H100", cpu=8, memory=65536, timeout=900, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def reference_h100(stages: list[str]) -> float:
+    return reference_work(stages, "_h100", H100_USD_PER_S)
+
+
 @app.local_entrypoint()
-def reference(stages: str = "probe,oracle"):
-    print(f"reference: PASS, {reference_gpu.remote(stages.split(',')):.0f} s")
+def reference(stages: str = "probe,oracle", h100: bool = False):
+    print(f"reference: PASS, {(reference_h100 if h100 else reference_gpu).remote(stages.split(',')):.0f} s")
 
 
-@app.function(image=llama, gpu=GPU, cpu=8, memory=65536, timeout=600, max_containers=1, scaledown_window=2, volumes=VOLUMES)
-def ours_gpu(stages: list[str]) -> float:
+def work(stages: list[str], tag: str, usd_per_s: float) -> float:
+    """The stages on the GPU of the caller. The binaries and the folder of the results have the tag of the card."""
+    out = f"/results/ours{tag}"
     t = time.monotonic()
     try:
-        run("cp /results/bin/blood_cpp /results/bin/blood_cpp_times /tmp/ && chmod +x /tmp/blood_cpp* && mkdir -p /results/ours && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
+        run(f"for x in blood_cpp blood_cpp_times llama-blood-server; do cp /results/bin/${{x}}{tag} /tmp/$x; done; chmod +x /tmp/*blood*; mkdir -p {out} && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
         for s in stages:
+            kind, _, name = s.partition(":")
+            server = f"/tmp/llama-blood-server {MODEL} --port {{port}} --kv-cache-dir /tmp/kv {SPEC.get(name, '')}"
             check = (" --check" if s == "parity" else "") + (f" --drafter {DRAFTER}" if s in WITH_DRAFTER else "")
             if s == "text":
                 run(f"timeout 60 /tmp/blood_cpp info {MODEL} --inkling && timeout 60 /tmp/blood_cpp generate {MODEL} --inkling --chat --effort low --prompt 'What is the capital of France? Answer in one sentence.' -n 120", 0, "Paris")
@@ -266,37 +366,68 @@ def ours_gpu(stages: list[str]) -> float:
                 run(peak.format("timeout 90 /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 32768 -ntg 32 -npl 16 -pps -kvu --output-format jsonl"), 0, "MiB")
             elif s == "snap":
                 # Three processes: one saves a prefix, one loads it, and one finds that the files were damaged.
-                jobs = "set -o pipefail; timeout 60 /tmp/blood_cpp jobs {} /results/jobs/{}.json /tmp --inkling --drafter " + DRAFTER + " 2>&1 | tee /results/ours/{}.jsonl"
+                jobs = "set -o pipefail; timeout 60 /tmp/blood_cpp jobs {} /results/jobs/{}.json /tmp --inkling --drafter " + DRAFTER + f" 2>&1 | tee {out}/{{}}.jsonl"
                 run("rm -rf /tmp/snaps; " + jobs.format(MODEL, "snap", "snap"), 0, '"saved":true')
                 run("ls -la /tmp/snaps; for f in /tmp/snaps/*.ink; do dd if=$f of=/dev/null bs=64M iflag=direct 2>&1 | tail -1; done; df -h /tmp | tail -1")
                 run(jobs.format(MODEL, "snap_warm", "snap_warm"), 0, '"restored":32768')
                 run("python3 -c 'import glob\nfor p in glob.glob(\"/tmp/snaps/*.ink\"):\n  f = open(p, \"r+b\"); f.seek(500_000_001); x = f.read(1)[0]; f.seek(500_000_001); f.write(bytes([x ^ 4]))'")
                 run(jobs.format(MODEL, "snap_damaged", "snap_damaged"), 0, "wrong digest")
+            elif s == "server":
+                run(f"mkdir -p /tmp/http && cp /results/bin/*.py /tmp/http/ && timeout 150 python3 /tmp/http/ink_http.py check /tmp/llama-blood-server {MODEL} {out}/server.json", 0, "server: PASS")
+            elif kind in ("agents", "agents32"):
+                # 16 coding agents on one repository with 512 new tokens each: cold, 3 times warm for each temperature, and after a restart.
+                # At temperature 0, the other modes are ze.
+                run("rm -rf /tmp/kv && " + HTTP.format(200, "agents", out, f"{kind}_{name}", f"/results/headline/repo_32k.txt {kind[6:] or 16} {'0,1' if name in ('plain', 'ze') else 1} 3 1 {server} --ctx 40000 --tail 2048 --agents {kind[6:] or 16}"))
+            elif kind == "replies":
+                run("rm -rf /tmp/kv && " + HTTP.format(400, "replies", out, f"replies_{name}", f"/results/quality/prompts.json 16 {server} --ctx 8192 --tail 8192"), 0, "replies: PASS")
+            elif kind == "niah":
+                # The retrieval test of inkling-verify: 15 prompts each of 4K, 32K, 64K, and 128K tokens.
+                # 128 tokens is the limit of the test. The model thinks at effort none too, and mostly runs out of tokens before it answers.
+                run(f"rm -rf /results/quality/niah_{name} && (/tmp/llama-blood-server {MODEL} --port 8099 --ctx 135168 --tail 4096 {SPEC[name]} > /tmp/niah.log 2>&1 &)"
+                    " && until curl -fs http://127.0.0.1:8099/health > /dev/null; do sleep 0.2; done && cd /verify"
+                    " && OPENAI_API_KEY=local timeout 560 venv/bin/python -m inkling_verify.benchmarks.niah run --data-dir /results/quality/niah_data --api openai-completions --model m"
+                    f" --base-url http://127.0.0.1:8099/v1 --max-output-tokens 128 --concurrency 1 --output /results/quality/niah_{name} 2>&1 | tail -5; cat /results/quality/niah_{name}/summary.json; pkill llama-blood")
+            elif s == "probe":
+                run(f"cp /results/bin/ink_probe{tag} /tmp/p && chmod +x /tmp/p && /tmp/p | tee {out}/probe.json", 0, '"mma_ok": true')
+            elif s == "llama_server":
+                run(f"cp /results/gguf/{GGUF} /tmp/m.gguf")
+                run(HTTP.format(420, "agents", out, "agents_llama_cpp", "/results/headline/repo_32k.txt 16 0 3 0 /llama/build/bin/llama-server -m /tmp/m.gguf -ngl 99 -fa on -c 557056 -np 16 -kvu -b 2048 -ub 2048 --jinja --port {port}"))
             elif s == "llama":
-                run(f"timeout 240 bash -c '{LLAMA_BENCH}'")
+                run(f"timeout 240 bash -c '{LLAMA_BENCH.replace('/results/ours', out)}'")
             else:
                 # Results of an earlier run must not pass for those of a run that failed.
                 for job in json.load(open(f"/results/jobs/{s}.json")):
-                    subprocess.run(f"rm -rf /results/ours/{job['name']} /results/ours/{job['name']}.*", shell=True, check=True)
+                    subprocess.run(f"rm -rf {out}/{job['name']} {out}/{job['name']}.*", shell=True, check=True)
                 # The time limit stops a kernel that hangs, before it costs 10 minutes of GPU time.
-                run(f"set -o pipefail; timeout {LIMIT.get(s, 60)} /tmp/blood_cpp{'_times' if s == 'times' else ''} jobs {MODEL} /results/jobs/{s}.json /results/ours --inkling{check} 2>&1 | tee /results/ours/{s}.jsonl"
+                run(f"set -o pipefail; timeout {LIMIT.get(s, 60)} /tmp/blood_cpp{'_times' if s.endswith('times') else ''} jobs {MODEL} /results/jobs/{s}.json {out} --inkling{check} 2>&1 | tee {out}/{s}.jsonl"
                     " | python3 -c 'import sys; [print(x[:420].rstrip(), flush=True) for x in sys.stdin]'")
     finally:
         spent = time.monotonic() - t
-        print(f"GPU seconds: {spent:.0f}, about ${spent * USD_PER_S:.2f}", flush=True)
+        print(f"GPU seconds: {spent:.0f}, about ${spent * usd_per_s:.2f}", flush=True)
         results.commit()
     return spent
 
 
+@app.function(image=llama, gpu=GPU, cpu=8, memory=65536, timeout=600, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def ours_gpu(stages: list[str]) -> float:
+    return work(stages, "", USD_PER_S)
+
+
+@app.function(image=llama_h100, gpu="H100", cpu=8, memory=65536, timeout=900, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def ours_h100(stages: list[str]) -> float:
+    return work(stages, "_h100", H100_USD_PER_S)
+
+
 @app.local_entrypoint()
-def ours(stages: str = "smoke"):
-    print(f"ours: PASS, {ours_gpu.remote(stages.split(',')):.0f} s")
+def ours(stages: str = "smoke", h100: bool = False):
+    print(f"ours: PASS, {(ours_h100 if h100 else ours_gpu).remote(stages.split(',')):.0f} s")
 
 
 @app.function(image=dev, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
-def build_memcheck():
-    """The same kernels for the H100, with the matrix instructions that it lacks in software."""
-    run("cd /src && blood pkg fetch && BC_INK=1 BC_ARCHS=90 bash tools/build_cuda.sh && blood build bcpp.main --release -o blood_cpp && cp blood_cpp /results/bin/blood_cpp_h100"
+def build_h100(times: bool = False):
+    """The same for the H100, and the probe that checks its matrix products."""
+    run(f"cd /src && blood pkg fetch && BC_INK=1 BC_INK_TIMES={'1' if times else ''} BC_ARCHS=90 bash tools/build_cuda.sh && blood build bcpp.main --release -o blood_cpp && cp blood_cpp /results/bin/blood_cpp{'_times' if times else ''}_h100"
+        " && blood build llama_blood_server.main --release -o llama-blood-server && cp llama-blood-server /results/bin/llama-blood-server_h100"
         " && nvcc -O3 -std=c++17 -gencode arch=compute_90,code=sm_90 -Isrc/kernels/cuda/inkling tests/ink_probe.cu -o /results/bin/ink_probe_h100")
     results.commit()
 
@@ -312,13 +443,13 @@ def memcheck_gpu(tools: list[str]) -> float:
         run("compute-sanitizer --tool memcheck --error-exitcode 9 /tmp/ink_probe_h100 oob 2>&1 | cut -c 1-200 | head -5; exit ${PIPESTATUS[0]}", 9, "Invalid __global__ read")
         for tool in tools:
             try:
-                run(f"timeout 260 compute-sanitizer --tool {tool} --error-exitcode 9 /tmp/blood_cpp_h100 jobs {MODEL} /results/jobs/{tool}.json /results/memcheck --inkling"
+                run(f"timeout 260 compute-sanitizer --tool {tool} --error-exitcode 9 /tmp/blood_cpp_h100 jobs {MODEL} /results/jobs/{tool}.json /results/memcheck --inkling --drafter {DRAFTER}"
                     f" > /results/memcheck/{tool}.log 2>&1; r=$?; cut -c 1-420 /results/memcheck/{tool}.log | (head -30; echo ...; tail -6); exit $r", 0, " 0 errors" if tool != "racecheck" else "0 hazards displayed (0 errors, 0 warnings)")
             except RuntimeError as e:
                 bad.append(f"{tool}: {e}")
     finally:
         spent = time.monotonic() - t
-        print(f"GPU seconds: {spent:.0f}, about ${spent * 0.00129:.2f}", flush=True)
+        print(f"GPU seconds: {spent:.0f}, about ${spent * H100_USD_PER_S:.2f}", flush=True)
         results.commit()
     if bad:
         raise RuntimeError("\n".join(bad))

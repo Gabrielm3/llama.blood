@@ -378,12 +378,13 @@ struct Parts {
     __device__ __forceinline__ Parts(const InkGeo &geo, uint8_t *a, bool f)
         : pm((Partial *)(a + geo.parts)), pu((float *)(a + geo.parts + up256((uint64_t)RL * geo.leaves * HQ * 8))), leaves(geo.leaves), full(f) {}
     __device__ __forceinline__ uint64_t at(uint32_t row, uint32_t leaf, uint32_t qh) const { return ((uint64_t)row * leaves + (full ? leaf : leaf % 8)) * HQ + qh; }
-    // Writes the leaf of a warp's queries j0 to j0 + 15.
+    // Writes the leaf of a warp's queries j0 to j0 + 15. The rows of a block can be far apart. An SWA row must not write a leaf that
+    // only another row sees: it shares its place with one of the row's own leaves, which another kernel writes at the same time.
     __device__ __forceinline__ void store(const Queries &qs, uint32_t h, uint32_t j0, uint32_t leaf, const Partial *p, const float (*u)[4]) const {
         const uint32_t g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
 #pragma unroll
         for (uint32_t e = 0; e < 2; e++) {
-            if (!qs.ok[e]) continue;
+            if (!qs.ok[e] || leaf < first_leaf(full, qs.pos[e]) || leaf > qs.pos[e] / LEAF) continue;
             const uint64_t i = at(qs.row[e], leaf, 3 * h + (j0 + g + 8 * e) % 3);
             if (t == 0) pm[i] = p[e];
 #pragma unroll
@@ -607,6 +608,7 @@ extern "C" __global__ __launch_bounds__(256) void ik_d_attn(IK_ARGS) {
     if (block >= ((const InkStep *)s)->n_rows / DB) return;
     const InkRow r = rows_of(s)[block * DB];
     const uint32_t warp = threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4, last = r.pos + DB - 1;
+    const uint32_t reach = last - ((const InkStep *)s)->ring_from; // how far back the rings still have the right positions
     // Query j is query head 4h + j % 4 of row j / 4. Thread 4g + t has dimensions 32t to 32t + 31 of queries g and g + 8.
     uint32_t q[2][16];
 #pragma unroll
@@ -616,7 +618,7 @@ extern "C" __global__ __launch_bounds__(256) void ik_d_attn(IK_ARGS) {
 #pragma unroll
         for (uint32_t k = 0; k < 4; k++) { const uint4 x = src[k]; q[e][4 * k] = x.x; q[e][4 * k + 1] = x.y; q[e][4 * k + 2] = x.z; q[e][4 * k + 3] = x.w; }
     }
-    // Slot i of the rings has the last position up to `last` that is i modulo 2,048, unless that is below 0.
+    // Slot i of the rings has the last position up to `last` that is i modulo 2,048, unless that is too far back.
     const auto back = [&](uint32_t slot) { return (last - slot) % DWIN; };
     const auto at = [&](uint32_t kv, uint32_t slot) { return draft_at(geo, a, last - back(slot) < r.prefix_len ? (uint32_t)PREFIX : r.agent, 0, layer, kv, h, slot); };
     Partial p[2] = {{-FLT_MAX, 0}, {-FLT_MAX, 0}};
@@ -650,7 +652,7 @@ extern "C" __global__ __launch_bounds__(256) void ik_d_attn(IK_ARGS) {
             for (uint32_t j = 0; j < 8; j++)
 #pragma unroll
                 for (uint32_t i = 2 * e; i < 2 * e + 2; i++) {
-                    x[j][i] = back(key0 + 8 * j + 2 * t + i % 2) <= last ? x[j][i] * SCORE_SCALE : -FLT_MAX;
+                    x[j][i] = back(key0 + 8 * j + 2 * t + i % 2) <= reach ? x[j][i] * SCORE_SCALE : -FLT_MAX;
                     top = fmaxf(top, x[j][i]);
                 }
             top = fmaxf(top, __shfl_xor_sync(~0u, top, 1));

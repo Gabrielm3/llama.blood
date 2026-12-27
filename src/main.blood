@@ -111,7 +111,7 @@ priv fn json_ids(ids: [u32]) -> str {
 pub const SAMPLE_USAGE: str = "[--temp T] [--top-k K] [--top-p P] [--min-p P] [--repeat-penalty R] [--repeat-last-n N] [--seed S]"
 
 /// llama.cpp's default chain (common.h): temperature 0.8, top-k 40, top-p 0.95, min-p 0.05, no penalty.
-priv fn llama_defaults() -> SampleParams {
+pub fn llama_defaults() -> SampleParams {
     SampleParams { temperature: 0.8f32, top_k: 40, top_p: 0.95f32, min_p: 0.05f32, repeat_penalty: 1.0f32, repeat_last_n: 64, seed: 0 }
 }
 

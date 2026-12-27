@@ -35,7 +35,7 @@ pub struct InkJob {
     pub top_p: f32
     pub min_p: f32
     pub seed: u64
-    /// Guesses for `run`: empty for none, `ze` for those that keep the model's tokens, or `mze` (see InkSpec). `width` is the rows
+    /// Guesses for `run`: a value of `--ze-mode`, or empty for none (see InkSpec). `width` is the rows
     /// per agent in a round, 0 to choose by measured times. `noise` is how much of its own noise an agent guesses with.
     pub spec: str
     pub width: u32
@@ -146,7 +146,15 @@ priv fn job_run(g: Gpu, m: InkModel, j: InkJob, out: str) needs { GpuSys, std.sy
         }
     }
     if j.times {
-        let rows: Vec<InkRow> = [InkRow { agent: a.to_u32(), pos: (np + j.suffixes[a].len() - 1).to_u32() + j.n - 1, prefix_len: base.to_u32(), token: crew.lanes[a].token, depth: 0 } for a in 0u64..na]
+        // The last tokens of each agent once more, as many as a round of that width checks.
+        let each = std.num.max(1, j.width.to_u64())
+        let rows: Vec<InkRow> = []
+        for a in 0u64..na {
+            for i in 0u64..each {
+                let k = j.n.to_u64() - each + i
+                rows.push(InkRow { agent: a.to_u32(), pos: (base + own[a].len() + k).to_u32() - 1, prefix_len: base.to_u32(), token: if k == 0 { own[a][own[a].len() - 1] } else { made[a][k - 1].pick }, depth: i.to_u32() })
+            }
+        }
         gr.step(rows, INK_DECODE)?
         gr.step(rows, INK_DECODE)?
         save_bytes("$out/${j.name}.times", gr.times(rows, INK_DECODE)?)?
@@ -180,6 +188,7 @@ priv fn job_run(g: Gpu, m: InkModel, j: InkJob, out: str) needs { GpuSys, std.sy
     }
     text.push("]")
     if j.spec != "" { text.push(",\"spec\":\"${j.spec}\",\"width\":${j.width},\"temperature\":${j.temperature},\"guessed\":${crew.guessed},\"kept\":${crew.kept},\"draft_ms\":${json_ms(crew.draft_ns)}") }
+    if crew.spec is .Soft(_) { text.push(",\"nats\":${crew.nats}") }
     if j.snaps != "" { text.push(",\"restored\":$restored,\"saved\":$saved,\"save_ms\":${json_ms(save_ns)}") }
     if j.profile > 0 {
         text.push(",\"kernel_us\":{")
@@ -192,7 +201,7 @@ priv fn job_run(g: Gpu, m: InkModel, j: InkJob, out: str) needs { GpuSys, std.sy
 
 /// The agents of a job after the prefix: fills their own tokens but the last one of each, and sets how they draw.
 priv fn job_crew(mut gr: InkGraph, j: InkJob, own: [Vec<u32>], base: u64, spec: InkSpec) -> InkCrew needs { GpuSys, std.sys.Fs } fails { GpuError } {
-    gr.fill_agents(own, base)?
+    gr.fill_agents([a.to_u32() for a in 0u64..own.len()], own, base)?
     let crew = InkCrew.new(base, spec, j.width.to_u64())
     crew.noise = j.noise
     for a in 0u64..own.len() {

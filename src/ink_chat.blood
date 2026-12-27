@@ -15,16 +15,6 @@ pub fn ink_effort(name: str) -> str fails { GpuError } {
     }
 }
 
-/// One message. `thinking` is the reasoning of an assistant message, `name` the tool that a tool message comes from. The
-/// arguments of a call are a JSON object as text, with sorted keys and no spaces.
-pub struct InkMsg {
-    pub role: ChatRole
-    pub text: str
-    pub thinking: str = ""
-    pub name: str = ""
-    pub calls: Vec<ChatCall> = []
-}
-
 priv fn ChatBuf.effort(mut b: ChatBuf, tok: Tokenizer, effort: str) fails { GpuError } {
     b.part(tok, "<|message_system|>", "", "<|content_text|>", "Thinking effort level: $effort")?
 }
@@ -39,10 +29,16 @@ priv fn ChatBuf.part(mut b: ChatBuf, tok: Tokenizer, role: str, name: str, conte
 }
 
 /// Prompt tokens for `msgs`. The model starts its own message, so the prompt ends after the last one. `tools` is the JSON
-/// list of tools with sorted keys and no spaces, or empty.
-pub fn ink_chat_encode(tok: Tokenizer, msgs: [InkMsg], tools: str, effort: str) -> Vec<u32> fails { GpuError } {
+/// list of tools with sorted keys and no spaces, or empty. The arguments of calls also have sorted keys and no spaces.
+pub fn ink_chat_encode(tok: Tokenizer, msgs: [ChatMsg], tools: str, effort: str) -> Vec<u32> fails { GpuError } {
+    let last = ChatLast {}
+    ink_chat_encode_after(tok, mut last, msgs, tools, effort)?
+}
+
+/// The same, for one prompt after another.
+pub fn ink_chat_encode_after(tok: Tokenizer, mut last: ChatLast, msgs: [ChatMsg], tools: str, effort: str) -> Vec<u32> fails { GpuError } {
     let level = ink_effort(effort)?
-    let b = ChatBuf { ids: [], plain: "" }
+    let b = ChatBuf { ids: [], plain: "", last: std.mem.replace(mut last, ChatLast {}) }
     if tools != "" { b.part(tok, "<|message_system|>", "tool_declare", "<|content_xml|>", tools)? }
     // The effort goes before the first message that is not a system message.
     let said = false
@@ -66,6 +62,7 @@ pub fn ink_chat_encode(tok: Tokenizer, msgs: [InkMsg], tools: str, effort: str) 
     }
     if !said { b.effort(tok, level)? }
     b.flush(tok)
+    last = b.last
     b.ids
 }
 
@@ -77,8 +74,8 @@ pub struct InkMsgFile { pub role: str, pub content: str, pub thinking: str, pub 
 @derive(std.Json)
 pub struct InkCallFile { pub name: str, pub args: str }
 
-pub fn InkChatFile.msgs(c: InkChatFile) -> Vec<InkMsg> fails { GpuError } {
-    let out: Vec<InkMsg> = []
+pub fn InkChatFile.msgs(c: InkChatFile) -> Vec<ChatMsg> fails { GpuError } {
+    let out: Vec<ChatMsg> = []
     for m in c.messages {
         let role: ChatRole = match m.role {
             "system" => ChatRole.System
@@ -87,7 +84,7 @@ pub fn InkChatFile.msgs(c: InkChatFile) -> Vec<InkMsg> fails { GpuError } {
             "tool" => ChatRole.Tool
             _ => fail GpuError { message: "unknown message role ${m.role}" }
         }
-        out.push(InkMsg { role, text: m.content.clone(), thinking: m.thinking.clone(), name: m.name.clone(), calls: [ChatCall { name: x.name.clone(), args: x.args.clone() } for x in m.calls] })
+        out.push(ChatMsg { role, text: m.content.clone(), thinking: m.thinking.clone(), name: m.name.clone(), calls: [ChatCall { name: x.name.clone(), args: x.args.clone() } for x in m.calls] })
     }
     out
 }

@@ -19,7 +19,9 @@ pub const INK_POSITIONS: u64 = 163_840
 priv const HEADS: u64 = 24
 priv const JOBS: u64 = 640
 /// `InkRow.agent` of a token of the shared prefix.
-pub const INK_PREFIX: u32 = 16
+pub const INK_PREFIX: u32 = 64
+/// The most agents that decode together.
+pub const INK_CREW: u64 = 32
 /// Layers from here on have MXFP8 experts.
 pub const INK_FP8_LAYER: u64 = 20
 /// bf16 values of convolution history per position.

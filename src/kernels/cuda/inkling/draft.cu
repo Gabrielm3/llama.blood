@@ -194,7 +194,8 @@ static __device__ __forceinline__ void take_best(float *x, ID id, F put) {
 }
 
 // The best K tokens of each row of logits. Every block finds those of 4,096 tokens, and the last one of a row to finish picks from
-// all blocks. With SUM the row's InkOut also gets the sum of exp(logit - 30) over all tokens. No capped logit is above 30.
+// all blocks. With SUM the row's InkOut also gets the sum of exp(logit - 30) over all tokens, when its agent has filters. No capped
+// logit is above 30.
 template <uint32_t K, bool SUM> static __device__ __forceinline__ void top_tokens(uint8_t *a, uint8_t *s) {
     const InkStep *st = (const InkStep *)s;
     const uint32_t row = blockIdx.y, piece = blockIdx.x, blocks = gridDim.x, tid = threadIdx.x;
@@ -234,7 +235,7 @@ template <uint32_t K, bool SUM> static __device__ __forceinline__ void top_token
     if (SUM && tid == 0) {
         float all = 0;
         for (uint32_t i = 0; i < blocks; i++) all += sums[i];
-        ((InkOut *)(s + S_OUT))[row].sum = all;
+        if (((const InkAgent *)(s + S_AGENTS))[rows_of(s)[row].agent].filters) ((InkOut *)(s + S_OUT))[row].sum = all;
     }
     constexpr uint32_t EACH = (49 * K + 255) / 256;
     Pick p[EACH];

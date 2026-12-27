@@ -84,11 +84,13 @@ static __device__ __forceinline__ void product_many(const uint8_t *m, const bf16
 
 // Kernels NAME_t1 for up to 8 rows and NAME_t4 for more: grid (panels, rows / 8 or 32); block 128.
 // NAME_t8 for more than 32 rows: grid (panels / 4, rows / 64); block 128.
+#define IK_BLOCK_PANEL blockIdx.x
+#define IK_BLOCK_ROWS blockIdx.y
 #define IK_DENSE(name, SPLIT, GROUPS, CH, U, SETUP, X, PUT)                                                   \
     extern "C" __global__ void name(IK_ARGS) {                                                                \
         using namespace ik;                                                                                   \
         const Timed timed(s, c);                                                                              \
-        const uint32_t panel = SPLIT ? blockIdx.x : blockIdx.x * 4 + threadIdx.x / 32, row0 = blockIdx.y * 8 * GROUPS; \
+        const uint32_t panel = SPLIT ? IK_BLOCK_PANEL : IK_BLOCK_PANEL * 4 + threadIdx.x / 32, row0 = IK_BLOCK_ROWS * 8 * GROUPS; \
         const InkStep *st = (const InkStep *)s;                                                               \
         uint32_t n = st->n_rows, panels;                                                                      \
         SETUP                                                                                                 \
@@ -139,7 +141,8 @@ IK_DENSE(ik_router_t4, true, 4, 144, 6, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 IK_DENSE(ik_router_t8, false, 8, 144, 4, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 
 // Logits 30 * tanh(z / 30) of the rows that need them, or z for the drafter, which caps its scores later. In PHASE_LAST that is the last row, stored as row 0.
-// The matrix is large, so 4 warps take 4 panels also with few rows. grid (panels / 4, rows / (8, 32, or 64)); block 128
+// The matrix is large, so 4 warps take 4 panels also with few rows. grid (panels / 4, 1); block 128
+// It does not fit in the L2 cache. ik_head_t8 has grid (rows / 64, panels / 4), so that blocks with the same panels run together.
 #define IK_HEAD_SETUP                                                                                         \
     const uint8_t *m = w + W_HEAD;                                                                            \
     const bf16 *x = (const bf16 *)(a + A_XIN);                                                                \
@@ -150,7 +153,15 @@ IK_DENSE(ik_router_t8, false, 8, 144, 4, IK_ROUTER_SETUP, x, IK_ROUTER_PUT)
 #define IK_HEAD_PUT y[(uint64_t)r * VOCAB_ROWS + 16 * panel + i] = st->phase == PHASE_DRAFT ? v : 30.0f * tanhf(v / 30.0f)
 IK_DENSE(ik_head_t1, false, 1, 144, 18, IK_HEAD_SETUP, x, IK_HEAD_PUT)
 IK_DENSE(ik_head_t4, false, 4, 144, 6, IK_HEAD_SETUP, x, IK_HEAD_PUT)
+#undef IK_BLOCK_PANEL
+#undef IK_BLOCK_ROWS
+#define IK_BLOCK_PANEL blockIdx.y
+#define IK_BLOCK_ROWS blockIdx.x
 IK_DENSE(ik_head_t8, false, 8, 144, 4, IK_HEAD_SETUP, x, IK_HEAD_PUT)
+#undef IK_BLOCK_PANEL
+#undef IK_BLOCK_ROWS
+#define IK_BLOCK_PANEL blockIdx.x
+#define IK_BLOCK_ROWS blockIdx.y
 
 // The context of the drafter: 4 taps of a token to one vector, and that to the keys and values of its 5 layers.
 #define IK_FC_SETUP                                                                                           \
@@ -362,13 +373,30 @@ extern "C" __global__ __launch_bounds__(256) void ik_argmax(IK_ARGS) {
                           __shfl_xor_sync(~0u, b.pick, d), __shfl_xor_sync(~0u, b.pick_z, d)};
         take(o.top, o.id); take(o.top2, o.id2); draw(o.pick_z, o.pick);
     }
+    if (ag.inv_t > 0) {
+        float sum = 0;
+#pragma unroll
+        for (uint32_t u = 0; u < 4; u++) {
+            const float y[4] = {x[u].x, x[u].y, x[u].z, x[u].w};
+#pragma unroll
+            for (uint32_t k = 0; k < 4; k++) sum += 4096 * piece + 4 * (256 * u + tid) + k < VOCAB ? expf((y[k] - b.top) * ag.inv_t) : 0.0f;
+        }
+        b.sum = warp_sum(sum);
+    }
     if (tid % 32 == 0) sh[tid / 32] = b;
     __syncthreads();
     if (tid) return;
+    // Adds up sums that count from different best tokens.
+    auto total = [&](const InkOut *from, uint32_t many) {
+        float sum = 0;
+        for (uint32_t k = 0; k < many; k++) sum += from[k].sum * expf((from[k].top - b.top) * ag.inv_t);
+        return sum;
+    };
     InkOut *best = (InkOut *)(a + A_BEST) + row * PIECES;
     uint32_t *done = (uint32_t *)(a + A_DONE) + row;
 #pragma unroll
     for (uint32_t k = 1; k < 8; k++) { take(sh[k].top, sh[k].id); take(sh[k].top2, sh[k].id2); draw(sh[k].pick_z, sh[k].pick); }
+    b.sum = total(sh, 8);
     best[piece] = b;
     __threadfence();
     if (atomicAdd(done, 1) + 1 != blocks) return;
@@ -379,6 +407,7 @@ extern "C" __global__ __launch_bounds__(256) void ik_argmax(IK_ARGS) {
         const InkOut o = best[k];
         take(o.top, o.id); take(o.top2, o.id2); draw(o.pick_z, o.pick);
     }
+    b.sum = total(best, blocks);
     if (ag.inv_t <= 0) b.pick = b.id;
     b.pick_z = logits[b.pick];
     b.next_z = row + 1 < n && rows[row + 1].depth ? logits[rows[row + 1].token] : -FLT_MAX;

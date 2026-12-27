@@ -19,14 +19,30 @@ template <uint32_t WARPS> static __device__ __forceinline__ float block_max(floa
     return v;
 }
 
+#ifdef IK_WIDEN
+// Where the products have no block scales, the NVFP4 inputs are stored as half floats, value times scale, in the order of
+// WideRows::add: [chunk of 64][thread t = 0 to 3][8 words]. They take the place of R, which nothing reads after the attention.
+constexpr uint64_t A_XW = A_REL;                                    // [RC][D] f16: the MLP input
+constexpr uint64_t A_AW = A_XW + Scratch<D * 2>::bytes;             // [RC][8][NE] f16: the down input
+static_assert(A_AW + Scratch<TOPK * NE * 2>::bytes <= A_ATT, "room for the half floats");
+#else
+constexpr uint64_t A_XW = 0, A_AW = 0; // not used
+#endif
+
 // Quantizes a row of N values, of which thread i has 8i to 8i + 7. All 32 threads of a warp must call this, also those
-// past the end of the row. whole is the largest magnitude of the row. codes and scales are the row's.
-template <uint32_t N> static __device__ __forceinline__ void quantize(const float *x, uint32_t i, bool fp8, float whole, uint8_t *codes, uint8_t *scales) {
+// past the end of the row. whole is the largest magnitude of the row. codes, scales, and wide are the row's.
+template <uint32_t N> static __device__ __forceinline__ void quantize(const float *x, uint32_t i, bool fp8, float whole, uint8_t *codes, uint8_t *scales, uint8_t *wide) {
     uint32_t *out = (uint32_t *)codes;
     if (!fp8) {
         uint32_t code;
         const uint32_t scale = quant_nvfp4(x, RowScale(whole), &code);
         if (i >= N / 8) return;
+#ifdef IK_WIDEN
+        uint4 words;
+        widen_column(code, scale, (uint32_t *)&words);
+        ((uint4 *)wide)[i / 8 * 8 + i % 4 * 2 + i / 4 % 2] = words;
+        return;
+#endif
         put_code(out, i, code);
         if (i % 2 == 0) scales[i / 2] = (uint8_t)scale;
         return;
@@ -82,7 +98,7 @@ extern "C" __global__ __launch_bounds__(288) void ik_route(IK_ARGS) {
             ls[rank] = add(fminf(z, 0.0f), -log1pf(expf(-fabsf(z))));
         }
     }
-    quantize<D>(x, i, v.layer >= FP8_LAYER, whole, a + A_XC + (uint64_t)row * D, a + A_XS + (uint64_t)row * 144);
+    quantize<D>(x, i, v.layer >= FP8_LAYER, whole, a + A_XC + (uint64_t)row * D, a + A_XS + (uint64_t)row * 144, a + A_XW + (uint64_t)row * D * 2);
     __syncthreads();
     if (i >= TOPK) return;
     float top = ls[0], p[TOPK];
@@ -157,6 +173,22 @@ template <bool TWO> static __device__ __forceinline__ void load_words(const uint
     }
 }
 
+// Writes a panel of 16 outputs for the rows of a job.
+template <bool FP8, bool DOWN, uint32_t GROUPS> static __device__ __forceinline__ void store_panel(uint8_t *a, const InkJob &job, uint32_t panel, float acc[GROUPS][4], float more) {
+    bf16 *y = (bf16 *)(a + (DOWN ? A_O2 : A_O13));
+    const float *rs = (const float *)(a + (DOWN ? A_RS2 : A_RS13));
+    const uint32_t g = threadIdx.x % 32 / 4, t = threadIdx.x % 4;
+#pragma unroll
+    for (uint32_t i = 0; i < 2 * GROUPS; i++) {
+        const uint32_t k = i / 2 * 8 + 2 * t + i % 2;
+        if (k >= job.n) continue;
+        const uint32_t to = job.slot[k];
+        const float f = FP8 ? 1.0f : mul(rs[to], more);
+        y[(uint64_t)to * D + 16 * panel + g] = (bf16)to_bf(FP8 ? acc[i / 2][i % 2] : mul(acc[i / 2][i % 2], f));
+        y[(uint64_t)to * D + 16 * panel + g + 8] = (bf16)to_bf(FP8 ? acc[i / 2][2 + i % 2] : mul(acc[i / 2][2 + i % 2], f));
+    }
+}
+
 // One panel of 16 outputs per warp, for the up to 8 * GROUPS rows of a job. U is the number of chunks in flight.
 template <bool FP8, bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __forceinline__ void expert_product(const uint8_t *w, uint8_t *a, const Consts &c) {
     constexpr uint32_t K = DOWN ? NE : D, CH = FP8 ? K / 32 : K / 64, SCALES = FP8 ? CH : 4 * CH, PER = FP8 ? 4 : 1;
@@ -195,6 +227,17 @@ template <bool FP8, bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __
             for (uint32_t j = 0; j < GROUPS; j++) load_words<!FP8>(xs[j] + c0 / PER + i, t == 0, sb[j] + i);
         }
         loads_first();
+#ifdef IK_WIDEN
+#pragma unroll
+        for (uint32_t i = 0; i < U; i++) {
+            const WideRows<false> rows((const uint32_t *)&p[i], sa[i / PER] >> 8 * (i % PER) & 255u);
+#pragma unroll
+            for (uint32_t j = 0; j < GROUPS; j++) {
+                const uint32_t bb[2] = {b[j][i].x, b[j][i].y};
+                if (8 * j < n) rows.add(acc[j], bb, sb[j][i / PER] >> 8 * (i % PER) & 255u);
+            }
+        }
+#else
 #pragma unroll
         for (uint32_t j = 0; j < GROUPS; j++) {
             if (8 * j >= n) break;
@@ -205,31 +248,81 @@ template <bool FP8, bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __
                 else mma_nvfp4(acc[j], (const uint32_t *)&p[i], bb, sa[i / PER], sb[j][i / PER]);
             }
         }
+#endif
     }
-    bf16 *y = (bf16 *)(a + (DOWN ? A_O2 : A_O13));
-    const float *rs = (const float *)(a + (DOWN ? A_RS2 : A_RS13));
-#pragma unroll
-    for (uint32_t i = 0; i < 2 * GROUPS; i++) {
-        const uint32_t k = i / 2 * 8 + 2 * t + i % 2;
-        if (k >= n) continue;
-        const uint32_t to = job.slot[k];
-        const float f = FP8 ? 1.0f : rs[to];
-        y[(uint64_t)to * D + 16 * panel + g] = (bf16)to_bf(FP8 ? acc[i / 2][i % 2] : mul(acc[i / 2][i % 2], f));
-        y[(uint64_t)to * D + 16 * panel + g + 8] = (bf16)to_bf(FP8 ? acc[i / 2][2 + i % 2] : mul(acc[i / 2][2 + i % 2], f));
-    }
+    store_panel<FP8, DOWN, GROUPS>(a, job, panel, acc, 1.0f);
 }
+
+#ifdef IK_WIDEN
+// The same for NVFP4 weights and inputs that are half floats already. With more than 8 rows, each warp brings the inputs of 8 of
+// them to shared memory for the 4 panels of its block.
+template <bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __forceinline__ void wide_product(const uint8_t *w, uint8_t *a, const Consts &c) {
+    constexpr uint32_t K = DOWN ? NE : D, CH = K / 64;
+    static_assert(CH % U == 0 && (GROUPS == 1 || GROUPS == 4), "whole batches, one group per warp");
+    __shared__ uint4 sh[GROUPS == 1 ? 1 : U][GROUPS][32][2];
+    const InkJob &job = ((const InkJob *)(a + A_JOBS))[blockIdx.y];
+    const uint32_t n = job.n;
+    if (n == 0) return;
+    const uint8_t *L = w + w_layer(Visit(c.chunk & 0xFFFFu).layer);
+    const uint32_t warp = threadIdx.x / 32, panel = blockIdx.x * 4 + warp, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
+    const uint32_t out_row = job.expert * D + 16 * panel, mine = GROUPS == 1 ? 0 : warp;
+    const uint4 *code = (const uint4 *)(L + (DOWN ? l_w2(false) : L_W13) + (uint64_t)(out_row / 16) * CH * 512) + lane;
+    const uint32_t *scale = (const uint32_t *)(L + (DOWN ? l_s2(false) : l_s13(false)) + (uint64_t)(out_row + g + 8 * t) * 4 * CH);
+    const uint32_t slot = job.slot[g + 8 * mine < n ? g + 8 * mine : 0]; // a missing row repeats the first one
+    const uint4 *x = (const uint4 *)(a + (DOWN ? A_AW + (uint64_t)slot * NE * 2 : A_XW + (uint64_t)(slot / 8) * D * 2)) + 2 * t;
+    float acc[GROUPS][4] = {};
+    for (uint32_t c0 = 0; c0 < CH; c0 += U) {
+        uint4 p[U], b[U][2];
+        uint32_t sa[U];
+#pragma unroll
+        for (uint32_t i = 0; i < U; i++) {
+            p[i] = code[(c0 + i) * 32];
+            b[i][0] = x[(c0 + i) * 8];
+            b[i][1] = x[(c0 + i) * 8 + 1];
+            sa[i] = t < 2 ? scale[c0 + i] : 0;
+        }
+        loads_first();
+        if (GROUPS > 1) {
+#pragma unroll
+            for (uint32_t i = 0; i < U; i++) { sh[i][mine][lane][0] = b[i][0]; sh[i][mine][lane][1] = b[i][1]; }
+            __syncthreads();
+        }
+#pragma unroll
+        for (uint32_t i = 0; i < U; i++) {
+            const WideRows<true> rows((const uint32_t *)&p[i], sa[i]);
+#pragma unroll
+            for (uint32_t j = 0; j < GROUPS; j++) {
+                if (8 * j >= n) break;
+                const uint4 at[2] = {GROUPS == 1 ? b[i][0] : sh[i][j][lane][0], GROUPS == 1 ? b[i][1] : sh[i][j][lane][1]};
+                rows.add(acc[j], (const uint32_t *)at);
+            }
+        }
+        if (GROUPS > 1) __syncthreads();
+    }
+    store_panel<false, DOWN, GROUPS>(a, job, panel, acc, WideRows<true>::MORE);
+}
+#endif
 
 } // namespace ik
 
 // _t1 for jobs of up to 8 rows, _t4 for up to 32. grid (36, jobs); block 128
 #define IK_EXPERT(name, FP8, DOWN, GROUPS, U) \
     extern "C" __global__ void name(IK_ARGS) { const ik::Timed timed(s, c); ik::expert_product<FP8, DOWN, GROUPS, U>(w, a, c); }
+#ifdef IK_WIDEN
+#define IK_WIDE(name, DOWN, GROUPS, U) \
+    extern "C" __global__ void name(IK_ARGS) { const ik::Timed timed(s, c); ik::wide_product<DOWN, GROUPS, U>(w, a, c); }
+IK_WIDE(ik_up_nv4_t1, false, 1, 9)
+IK_WIDE(ik_up_nv4_t4, false, 4, 6)
+IK_WIDE(ik_down_nv4_t1, true, 1, 9)
+IK_WIDE(ik_down_nv4_t4, true, 4, 6)
+#else
 IK_EXPERT(ik_up_nv4_t1, false, false, 1, 18)
 IK_EXPERT(ik_up_nv4_t4, false, false, 4, 6)
-IK_EXPERT(ik_up_mx8_t1, true, false, 1, 24)
-IK_EXPERT(ik_up_mx8_t4, true, false, 4, 8)
 IK_EXPERT(ik_down_nv4_t1, false, true, 1, 18)
 IK_EXPERT(ik_down_nv4_t4, false, true, 4, 6)
+#endif
+IK_EXPERT(ik_up_mx8_t1, true, false, 1, 24)
+IK_EXPERT(ik_up_mx8_t4, true, false, 4, 8)
 IK_EXPERT(ik_down_mx8_t1, true, true, 1, 12)
 IK_EXPERT(ik_down_mx8_t4, true, true, 4, 4)
 
@@ -257,6 +350,6 @@ extern "C" __global__ void ik_act(IK_ARGS) {
         amax = fmaxf(amax, fabsf(y[k]));
     }
     const float whole = block_max<5>(amax, sh);
-    quantize<NE>(y, i, v.layer >= FP8_LAYER, whole, a + A_AC + (uint64_t)at * NE, a + A_AS + (uint64_t)at * 72);
+    quantize<NE>(y, i, v.layer >= FP8_LAYER, whole, a + A_AC + (uint64_t)at * NE, a + A_AS + (uint64_t)at * 72, a + A_AW + (uint64_t)at * NE * 2);
     if (i == 0) ((float *)(a + A_RS2))[at] = mul(mul(whole, ((const float *)(L + L_AMAX2))[e]), __frcp_rn(mul(1536.0f, den)));
 }

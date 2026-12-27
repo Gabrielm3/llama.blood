@@ -74,13 +74,15 @@ priv fn noise(key: u64, pos: u64, id: u32) -> f64 {
     -std.f64.ln(-std.f64.ln(u))
 }
 
+/// What a token with this logit has in the race after position `pos`. The agent draws the token with the most.
+pub fn InkDraw.score(d: InkDraw, logit: f32, pos: u64, id: u32) -> f64 { logit.to_f64() / d.temperature.to_f64() + noise(d.key(), pos, id) }
+
 /// The index of the token of `from` that `d` draws after position `pos`.
 pub fn ink_draw(from: [Cand], d: InkDraw, pos: u64) -> u64 {
-    let key = d.key()
     let best: u64 = 0
     let most = -std.f64.INFINITY
     for i in 0u64..from.len() {
-        let x = from[i].logit.to_f64() / d.temperature.to_f64() + noise(key, pos, from[i].id)
+        let x = d.score(from[i].logit, pos, from[i].id)
         if x > most || (x == most && from[i].id < from[best].id) {
             most = x
             best = i

@@ -143,7 +143,7 @@ typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; 
 // graph, and from then on one call launches all of it. In a graph, the kernels between two barriers run at
 // the same time. The list is compared as bytes, so a node has no padding and unused bytes are zero.
 // No kernel waits for ik_fetch, which only warms the L2 cache: its nodes have BC_SIDE in `group`.
-enum { BC_ARG_BYTES = 160, BC_GRAPHS = 16 };
+enum { BC_ARG_BYTES = 160, BC_GRAPHS = 64 };
 #define BC_SIDE 0x80000000u
 typedef struct {
     CUfunction fn;
