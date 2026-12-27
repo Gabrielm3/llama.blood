@@ -49,7 +49,7 @@ extern "C" __global__ void ik_layout(IK_ARGS) {
         L_PROJ, L_WO, L_GATE, L_GATE_BIAS, L_ATTN_NORM, L_MLP_NORM, L_Q_SCALE, L_R_SCALE, L_REL, L_K_CONV, L_V_CONV,
         L_ATTN_CONV, L_MLP_CONV, L_ATTN_QUERY, L_MLP_QUERY, L_MSG_QUERY, L_CTRL_DOWN, L_CTRL_UP, L_AMAX13, L_DEN13, L_AMAX2,
         L_DEN2, L_W13, l_s13(false), l_w2(false), l_s2(false), l_s13(true), l_w2(true), l_s2(true),
-        A_XIN, A_RLOG, A_IDS, A_LOGITS, A_CACHES,
+        A_XIN, A_RLOG, A_IDS, A_LOGITS, A_CACHES, S_OUT,
     };
     const uint32_t n = sizeof v / sizeof v[0];
     if (threadIdx.x == 0) *(uint64_t *)a = n;

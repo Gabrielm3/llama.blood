@@ -277,7 +277,7 @@ priv fn open_file(dir: str) -> InkFile needs { std.sys.Fs } fails { GpuError } {
 pub fn ink_info(dir: str) -> str needs { std.sys.Fs } fails { GpuError } {
     let f = open_file(dir)?
     let w = InkWeights.new()
-    "model Inkling 2 Mini\nlayers $INK_LAYERS (layers 6 to 17 run 3 times, $INK_VISITS visits per token)\nwidth $INK_D, 24 query heads, 8 key and value heads of 128\nexperts 128 per layer, 8 per token (layers 0 to 19 NVFP4, 20 to 23 MXFP8)\ntokens $INK_VOCAB\npositions at most ${INK_LEAF * INK_LEAVES}\ntensors in the file ${f.plan.tensors.len()}, in use ${f.plan.count} (${f.plan.bytes} bytes)\nGPU memory for weights ${w.layer(INK_LAYERS)} bytes\n"
+    "model Inkling 2 Mini\nlayers $INK_LAYERS (layers 6 to 17 run 3 times, $INK_VISITS visits per token)\nwidth $INK_D, 24 query heads, 8 key and value heads of 128\nexperts 128 per layer, 8 per token (layers 0 to 19 NVFP4, 20 to 23 MXFP8)\ntokens $INK_VOCAB\npositions at most $INK_POSITIONS\ntensors in the file ${f.plan.tensors.len()}, in use ${f.plan.count} (${f.plan.bytes} bytes)\nGPU memory for weights ${w.layer(INK_LAYERS)} bytes\n"
 }
 
 /// Opens a model directory. With `check`, it also compares every packed matrix with the bytes of the file.
@@ -338,9 +338,9 @@ priv fn pack_all(g: Gpu, held: [LoadStep], weights: Buf, stage: Buf, step: Buf, 
         for i in 0u64..held.len() {
             e.pipe(if pass == 0 { pack } else { verify })?
             e.buf(0, weights, 0)?
-            e.buf(1, step, 0)?
-            e.buf(2, stage, 0)?
-            e.buf(3, step, i * 128)?
+            e.buf(1, stage, 0)?
+            e.buf(2, step, i * 128)?
+            e.params(3, [0u32; 22])?
             e.dispatch([4096, 1, 1], [256, 1, 1])?
         }
         e.submit()?
@@ -361,9 +361,9 @@ priv fn layout_check(g: Gpu, w: InkWeights, s: InkScratch, arena: Buf, step: Buf
     let e = g.begin()?
     e.pipe(g.pipeline("ik_layout", [0, 0, 0, 0, 0])?)?
     e.buf(0, step, 0)?
-    e.buf(1, step, 0)?
-    e.buf(2, arena, 0)?
-    e.buf(3, step, 0)?
+    e.buf(1, arena, 0)?
+    e.buf(2, step, 0)?
+    e.params(3, [0u32; 22])?
     e.dispatch([1, 1, 1], [256, 1, 1])?
     e.submit()?
     let _span = e.wait()?

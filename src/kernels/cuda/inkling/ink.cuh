@@ -1,11 +1,10 @@
 // Shared by the Inkling 2 Mini kernels: the step ABI, the weight and arena layouts, and exact roundings.
 //
-// Every ik_ kernel takes four device pointers and then Consts:
+// Every ik_ kernel takes three device pointers, InkGeo by value, and then Consts:
 //   w     packed weights, from byte 0
-//   tab   the layout table, an array of InkEntry. Entries 0 to 5 are the caches (TAB_*).
-//   a     the arena: scratch at the fixed A_* offsets below, then the caches
+//   a     the arena: scratch at the fixed A_* offsets below, then what InkGeo describes
 //   s     the step buffer: InkStep, rows, agents, output. ik_pack and ik_pack_check read an InkPack instead.
-//   Consts {row bucket, 24, 8, 128, opcode << 16 | visit}
+//   Consts {row capacity, number of the kernel, 0, 0, opcode << 16 | visit}
 //
 // The text model has 24 layers. Layers 6 to 17 run three times, so a token makes 48 visits:
 // 0 to 5, then 6 to 17 three times, then 18 to 23. Each visit has its own KV and convolution history.
@@ -31,7 +30,13 @@ struct InkAgent {
     float temperature, top_p, min_p, repeat_penalty;
     uint32_t repeat_last_n, flags;
 };
-struct InkEntry { uint64_t offset, length; uint32_t kind, dtype, dim0, dim1, dim2, row_stride, block_k, flags; };
+// Where the caches and the attention partials start in the arena, and how many positions a cache has per stream. It is
+// a kernel argument, so nothing waits for a read of it.
+struct InkGeo {
+    uint64_t full_prefix, full_tail, swa_prefix, swa_tail, conv_prefix, conv_tail, parts;
+    uint32_t agents, full_prefix_cap, full_tail_cap, swa_prefix_cap, swa_tail_cap, conv_prefix_cap, conv_tail_cap;
+    uint32_t leaves; // partials per row
+};
 // One matrix to pack: `rows` rows of `row_bytes` bytes at `raw` in the arena, and its packed form at
 // `packed` in the weights. kind 0 is BF16, kind 1 is expert codes.
 struct InkPack { uint64_t raw, packed; uint32_t rows, row_bytes, kind, pad; };
@@ -39,17 +44,17 @@ struct InkOut { uint32_t id, id2; float top, top2; };
 static_assert(sizeof(InkStep) == 64 && offsetof(InkStep, rows_off) == 32, "InkStep");
 static_assert(sizeof(InkRow) == 32 && offsetof(InkRow, parent) == 20, "InkRow");
 static_assert(sizeof(InkAgent) == 64 && offsetof(InkAgent, temperature) == 40, "InkAgent");
-static_assert(sizeof(InkEntry) == 48 && sizeof(InkPack) == 32 && sizeof(InkOut) == 16, "InkEntry");
+static_assert(sizeof(InkGeo) == 88 && sizeof(InkPack) == 32 && sizeof(InkOut) == 16, "InkGeo");
 
-enum { TAB_FULL_PREFIX, TAB_FULL_TAIL, TAB_SWA_PREFIX, TAB_SWA_TAIL, TAB_CONV_PREFIX, TAB_CONV_TAIL };
 enum { PHASE_DECODE = 0, PHASE_FILL = 1, PHASE_LAST = 2 }; // which rows need logits: all, none, the last
 enum : uint32_t { PREFIX = 16 };                            // InkRow.agent of a row of the shared prefix
+enum : uint32_t { KEEP = 1 };                               // InkRow.flags: this row goes into the convolution history
 
 constexpr uint32_t D = 2304, HQ = 24, HK = 8, HD = 128, DREL = 16, EXTENT = 1024, WINDOW = 1024;
 constexpr uint32_t EXPERTS = 128, TOPK = 8, NE = 1152, RANK = 64, VOCAB = 200058, VOCAB_ROWS = 201024;
-constexpr uint32_t RC = 128;                 // rows the scratch holds
-constexpr uint32_t LEAF = 256;               // keys per attention partial
-constexpr uint32_t LEAVES = 168;             // partials per row, so at most 43,008 positions
+constexpr uint32_t RC = 2048;                // rows the scratch holds
+constexpr uint32_t RL = 128;                 // rows that can have logits, and rows that can have attention partials
+constexpr uint32_t ATOM = 64, LEAF = 256;    // keys per step of the attention, and per partial
 constexpr uint32_t CONV_WIDTH = 1024 + 1024 + D + D;  // K, V, attention output, MLP output
 constexpr uint32_t STREAM_K = 0, STREAM_V = 1024, STREAM_ATTN = 2048, STREAM_MLP = 2048 + D;
 
@@ -117,9 +122,7 @@ constexpr uint64_t A_GF = A_HID + 4 * Scratch<RANK * 2>::bytes;     // [stream][
 constexpr uint64_t A_PROJ = A_GF + 4 * Scratch<D * 8>::bytes;       // [RC][P_ALL] bf16
 constexpr uint64_t A_QC = A_PROJ + Scratch<P_ALL * 2>::bytes;       // [RC][24][128] bf16
 constexpr uint64_t A_REL = A_QC + Scratch<HQ * HD * 2>::bytes;      // [RC][24][1024] bf16, by distance
-constexpr uint64_t A_PM = A_REL + Scratch<HQ * EXTENT * 2>::bytes;  // [RC][LEAVES][24] {max, mass}
-constexpr uint64_t A_PU = A_PM + Scratch<LEAVES * HQ * 8>::bytes;   // [RC][LEAVES][24][128] f32
-constexpr uint64_t A_ATT = A_PU + Scratch<LEAVES * HQ * HD * 4>::bytes; // [RC][3072] bf16
+constexpr uint64_t A_ATT = A_REL + Scratch<HQ * EXTENT * 2>::bytes; // [RC][3072] bf16
 constexpr uint64_t A_WO = A_ATT + Scratch<HQ * HD * 2>::bytes;      // [RC][D] bf16
 constexpr uint64_t A_AOUT = A_WO + Scratch<D * 2>::bytes;           // [RC][D] bf16: after the convolution
 constexpr uint64_t A_MIN = A_AOUT + Scratch<D * 2>::bytes;          // [RC][D] bf16: MLP input
@@ -131,17 +134,20 @@ constexpr uint64_t A_RS2 = A_RS13 + Scratch<TOPK * 4>::bytes;       // [RC][8] f
 constexpr uint64_t A_XC = A_RS2 + Scratch<TOPK * 4>::bytes;         // [RC] 2304 bytes: codes of the MLP input, see put_code
 constexpr uint64_t A_XS = A_XC + Scratch<D>::bytes;                 // [RC] 144 bytes: scales
 constexpr uint64_t A_JOBS = A_XS + Scratch<144>::bytes;             // [JOBS] InkJob
-constexpr uint32_t JOBS = 256;
-constexpr uint64_t A_O13 = A_JOBS + 64ull * JOBS;                   // [RC][8][D] bf16
+constexpr uint32_t JOBS = 640;
+constexpr uint64_t A_O13 = A_JOBS + 160ull * JOBS;                  // [RC][8][D] bf16
 constexpr uint64_t A_AC = A_O13 + Scratch<TOPK * D * 2>::bytes;     // [RC][8] 1152 bytes: codes of the down input
 constexpr uint64_t A_AS = A_AC + Scratch<TOPK * NE>::bytes;         // [RC][8] 72 bytes
 constexpr uint64_t A_O2 = A_AS + Scratch<TOPK * 72>::bytes;         // [RC][8][D] bf16
-constexpr uint64_t A_LOGITS = A_O2 + Scratch<TOPK * D * 2>::bytes;  // [RC][VOCAB_ROWS] f32
-constexpr uint64_t A_CACHES = A_LOGITS + Scratch<VOCAB_ROWS * 4>::bytes;
+constexpr uint64_t A_MOUT = A_O2 + Scratch<TOPK * D * 2>::bytes;    // [RC][D] bf16: sum of the experts, only in steps with depth > 0
+constexpr uint64_t A_BEST = A_MOUT + Scratch<D * 2>::bytes;         // [RL][PIECES] InkOut, then [RL] u32 of finished pieces
+constexpr uint32_t PIECES = 64;
+constexpr uint64_t A_LOGITS = A_BEST + up256(RL * PIECES * 16) + up256(RL * 4); // [RL][VOCAB_ROWS] f32
+constexpr uint64_t A_CACHES = A_LOGITS + up256((uint64_t)RL * VOCAB_ROWS * 4);
 
-// Up to 8 rows that one expert serves. slot[i] is 8 * row + place among the row's experts.
-struct InkJob { uint32_t expert, n, slot[8], pad[6]; };
-static_assert(sizeof(InkJob) == 64, "InkJob");
+// Up to 8 or 32 rows that one expert serves. slot[i] is 8 * row + place among the row's experts.
+struct InkJob { uint32_t expert, n, slot[32], pad[6]; };
+static_assert(sizeof(InkJob) == 160, "InkJob");
 
 struct Visit {
     uint32_t v, layer, pass;
@@ -184,14 +190,16 @@ static __device__ __forceinline__ float sigmoid_a(float x) {
 // so all loads of a batch before it are in flight together.
 static __device__ __forceinline__ void loads_first() { asm volatile("membar.cta;" ::: "memory"); }
 
-static __device__ __forceinline__ void load8(const bf16 *p, float *x) { // 16 B aligned
-    const uint4 v = *(const uint4 *)p;
+// 8 values in 4 registers, for loads that wait a while for their use. 16 B aligned.
+typedef uint4 packed8;
+static __device__ __forceinline__ packed8 pack8(const bf16 *p) { return *(const uint4 *)p; }
+static __device__ __forceinline__ packed8 pack8(const float *x) { return make_uint4(pack_bf(x[0], x[1]), pack_bf(x[2], x[3]), pack_bf(x[4], x[5]), pack_bf(x[6], x[7])); }
+static __device__ __forceinline__ void unpack8(const packed8 &v, float *x) {
     x[0] = bf(v.x); x[1] = bf_hi(v.x); x[2] = bf(v.y); x[3] = bf_hi(v.y);
     x[4] = bf(v.z); x[5] = bf_hi(v.z); x[6] = bf(v.w); x[7] = bf_hi(v.w);
 }
-static __device__ __forceinline__ void store8(bf16 *p, const float *x) {
-    *(uint4 *)p = make_uint4(pack_bf(x[0], x[1]), pack_bf(x[2], x[3]), pack_bf(x[4], x[5]), pack_bf(x[6], x[7]));
-}
+static __device__ __forceinline__ void load8(const bf16 *p, float *x) { unpack8(pack8(p), x); }
+static __device__ __forceinline__ void store8(bf16 *p, const float *x) { *(uint4 *)p = pack8(x); }
 static __device__ __forceinline__ void load8(const float *p, float *x) {
     const float4 a = ((const float4 *)p)[0], b = ((const float4 *)p)[1];
     x[0] = a.x; x[1] = a.y; x[2] = a.z; x[3] = a.w; x[4] = b.x; x[5] = b.y; x[6] = b.z; x[7] = b.w;
@@ -205,21 +213,21 @@ static __device__ __forceinline__ void store8(float *p, const float *x) {
 constexpr uint32_t ROW_THREADS = 288, ROW_WARPS = 9;
 // Adds each of the N values over the whole block, always in the same order. sh is shared, N * 9 floats.
 template <uint32_t N> static __device__ __forceinline__ void block_sum(float *v, float *sh) {
+#pragma unroll
+    for (uint32_t s = 16; s; s /= 2)
+#pragma unroll
+        for (uint32_t i = 0; i < N; i++) v[i] += __shfl_xor_sync(~0u, v[i], s);
+    __syncthreads();
+    if (threadIdx.x % 32 == 0)
+#pragma unroll
+        for (uint32_t i = 0; i < N; i++) sh[i * ROW_WARPS + threadIdx.x / 32] = v[i];
     __syncthreads();
 #pragma unroll
-    for (uint32_t i = 0; i < N; i++) {
+    for (uint32_t i = 0; i < N; i++) v[i] = sh[i * ROW_WARPS];
 #pragma unroll
-        for (uint32_t s = 16; s; s /= 2) v[i] += __shfl_xor_sync(~0u, v[i], s);
-        if (threadIdx.x % 32 == 0) sh[i * ROW_WARPS + threadIdx.x / 32] = v[i];
-    }
-    __syncthreads();
+    for (uint32_t w = 1; w < ROW_WARPS; w++)
 #pragma unroll
-    for (uint32_t i = 0; i < N; i++) {
-        float t = sh[i * ROW_WARPS];
-#pragma unroll
-        for (uint32_t w = 1; w < ROW_WARPS; w++) t += sh[i * ROW_WARPS + w];
-        v[i] = t;
-    }
+        for (uint32_t i = 0; i < N; i++) v[i] += sh[i * ROW_WARPS + w];
 }
 
 // E4M3 of a value from 0 to 448, nearest with ties to even.
@@ -242,10 +250,10 @@ static __device__ __forceinline__ uint32_t to_e2m1(float x, float *value) {
     return c | sign << 3;
 }
 
-// Codes in the order of the tensor core products, so that a thread reads its B registers in a row:
-// [thread t = 0 to 3][chunk][2] words, for CH chunks of 32 bytes. word is the natural index.
-static __device__ __forceinline__ void put_code(uint32_t *out, uint32_t chunks, uint32_t word, uint32_t v) {
-    out[word % 4 * 2 * chunks + word / 8 * 2 + word % 8 / 4] = v;
+// Codes in the order of the tensor core products: [chunk][thread t = 0 to 3][2] words, for chunks of 32 bytes. The 4 threads
+// read a chunk of a row together, so that a load of a warp touches one cache line per row. word is the natural index.
+static __device__ __forceinline__ void put_code(uint32_t *out, uint32_t word, uint32_t v) {
+    out[word / 8 * 8 + word % 4 * 2 + word % 8 / 4] = v;
 }
 
 struct RowScale { // the scale of one NVFP4 row, from its largest magnitude
@@ -256,35 +264,34 @@ struct RowScale { // the scale of one NVFP4 row, from its largest magnitude
         outer = mul(amax, 1.0f / 1536.0f);
     }
 };
-// 16 values as NVFP4: 8 bytes of codes, low nibble first, and a scale. It tries a scale that maps the largest
-// value to 6 and one that maps it to 4, and keeps the one with the smaller error (6 on a tie).
+// Quantizers for a row whose values are split over the threads of a warp, 8 per thread. All 32 threads must call them.
+// NVFP4: threads 2i and 2i + 1 share a block of 16 values and its scale. It returns the scale, and the codes of the 8
+// values, low nibble first. It tries a scale that maps the largest value to 6 and one that maps it to 4, and keeps the one
+// with the smaller error (6 on a tie).
 static __device__ __forceinline__ uint32_t quant_nvfp4(const float *x, const RowScale &r, uint32_t *codes) {
     float m = 0;
 #pragma unroll
-    for (uint32_t i = 0; i < 16; i++) m = fmaxf(m, fabsf(x[i]));
-    uint32_t code[2][2], scale[2];
+    for (uint32_t i = 0; i < 8; i++) m = fmaxf(m, fabsf(x[i]));
+    m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+    uint32_t code[2], scale[2];
     float err[2];
 #pragma unroll
     for (uint32_t k = 0; k < 2; k++) {
         scale[k] = to_e4m3(fminf(mul(m, mul(r.enc, k ? 0.25f : 1.0f / 6.0f)), 448.0f));
         const float s = from_e4m3(scale[k]), inv = fminf(__fdiv_rn(1.0f, mul(s, r.dec)), FLT_MAX);
-        float e[16];
-        code[k][0] = code[k][1] = 0;
+        float e[8];
+        code[k] = 0;
 #pragma unroll
-        for (uint32_t i = 0; i < 16; i++) {
+        for (uint32_t i = 0; i < 8; i++) {
             float q;
-            code[k][i / 8] |= to_e2m1(mul(x[i], inv), &q) << (4 * (i % 8));
+            code[k] |= to_e2m1(mul(x[i], inv), &q) << (4 * i);
             e[i] = fabsf(add(mul(mul(q, s), r.outer), -x[i]));
         }
-#pragma unroll
-        for (uint32_t n = 8; n; n /= 2)
-#pragma unroll
-            for (uint32_t i = 0; i < n; i++) e[i] = add(e[2 * i], e[2 * i + 1]);
-        err[k] = e[0];
+        err[k] = add(add(add(e[0], e[1]), add(e[2], e[3])), add(add(e[4], e[5]), add(e[6], e[7])));
+        err[k] = add(err[k], __shfl_xor_sync(~0u, err[k], 1));
     }
     const uint32_t pick = err[1] < err[0];
-    codes[0] = pick ? code[1][0] : code[0][0];
-    codes[1] = pick ? code[1][1] : code[0][1];
+    *codes = code[pick ? 1 : 0];
     return pick ? scale[1] : scale[0];
 }
 
@@ -302,36 +309,57 @@ static __device__ __forceinline__ uint32_t mxfp8_value(float x, uint32_t e) {
 
 // Where a cached key or value of 128 bf16 lives. kv is 0 for keys, 1 for values. The prefix store holds the
 // shared prefix once, and each agent has its own tail. An SWA cache is a ring whose size is a power of two.
-//   FULL and SWA prefix  [visit][kv][head][position]            dim1 positions
-//   FULL and SWA tail    [visit][agent][kv][head][position]     dim0 agents, dim1 positions
-//   convolution prefix   [visit][position][CONV_WIDTH]          dim1 positions, a ring
-//   convolution tail     [visit][agent][position][CONV_WIDTH]   dim0 agents, dim1 positions, a ring
+//   FULL and SWA prefix  [visit][kv][head][position]
+//   FULL and SWA tail    [visit][agent][kv][head][position]
+//   convolution prefix   [visit][position][CONV_WIDTH]          a ring
+//   convolution tail     [visit][agent][position][CONV_WIDTH]   a ring
 struct Cache {
     uint8_t *prefix, *tail;
     uint32_t prefix_cap, tail_cap, prefix_len, head;
     bool full, only_prefix;
-    __device__ __forceinline__ Cache(const InkEntry *t, uint8_t *a, const Visit &v, uint32_t h, uint32_t agent, uint32_t p)
+    __device__ __forceinline__ Cache(const InkGeo &geo, uint8_t *a, const Visit &v, uint32_t h, uint32_t agent, uint32_t p)
         : prefix_len(p), head(h), full(v.full), only_prefix(agent == PREFIX) {
-        const InkEntry *e = t + (full ? TAB_FULL_PREFIX : TAB_SWA_PREFIX);
-        prefix_cap = e[0].dim1; tail_cap = e[1].dim1;
-        prefix = a + e[0].offset + 256ull * v.cache() * 2 * HK * prefix_cap;
-        tail = a + e[1].offset + 256ull * (v.cache() * (uint64_t)e[1].dim0 + (only_prefix ? 0 : agent)) * 2 * HK * tail_cap;
+        prefix_cap = full ? geo.full_prefix_cap : geo.swa_prefix_cap;
+        tail_cap = full ? geo.full_tail_cap : geo.swa_tail_cap;
+        prefix = a + (full ? geo.full_prefix : geo.swa_prefix) + 256ull * v.cache() * 2 * HK * prefix_cap;
+        tail = a + (full ? geo.full_tail : geo.swa_tail) + 256ull * (v.cache() * (uint64_t)geo.agents + (only_prefix ? 0 : agent)) * 2 * HK * tail_cap;
     }
+    // Any position gives an address inside the caches, also one that was never written.
     __device__ __forceinline__ bf16 *at(uint32_t kv, uint32_t pos) const {
         const uint32_t row = kv * HK + head;
-        if (only_prefix || pos < prefix_len) return (bf16 *)(prefix + 256ull * ((uint64_t)row * prefix_cap + (full ? pos : pos & (prefix_cap - 1))));
-        return (bf16 *)(tail + 256ull * ((uint64_t)row * tail_cap + (full ? pos - prefix_len : pos & (tail_cap - 1))));
+        const bool shared = only_prefix || pos < prefix_len;
+        const uint32_t cap = shared ? prefix_cap : tail_cap, p = full ? (shared ? pos : pos - prefix_len) : pos & (cap - 1);
+        return (bf16 *)((shared ? prefix : tail) + 256ull * ((uint64_t)row * cap + p));
     }
 };
-static __device__ __forceinline__ bf16 *conv_at(const InkEntry *tab, uint8_t *a, uint32_t visit, const InkRow &r, uint32_t pos) {
-    const bool shared = r.agent == PREFIX || pos < r.prefix_len;
-    const InkEntry &e = tab[shared ? TAB_CONV_PREFIX : TAB_CONV_TAIL];
-    const uint64_t ring = shared ? visit : (uint64_t)visit * e.dim0 + r.agent;
-    return (bf16 *)(a + e.offset) + (ring * e.dim1 + (pos & (e.dim1 - 1))) * CONV_WIDTH;
+static __device__ __forceinline__ bf16 *conv_at(const InkGeo &geo, uint8_t *a, uint32_t visit, const InkRow &r, uint32_t pos) {
+    const bool shared = r.agent == PREFIX || (int32_t)(pos - r.prefix_len) < 0; // pos can be a little below 0
+    const uint32_t cap = shared ? geo.conv_prefix_cap : geo.conv_tail_cap;
+    const uint64_t ring = shared ? visit : (uint64_t)visit * geo.agents + r.agent;
+    return (bf16 *)(a + (shared ? geo.conv_prefix : geo.conv_tail)) + (ring * cap + (pos & (cap - 1))) * CONV_WIDTH;
 }
 
-static __device__ __forceinline__ const InkRow *rows_of(const uint8_t *s) { return (const InkRow *)(s + 64); }
+// The step buffer: InkStep, [RC] InkRow, [16] InkAgent, [RL] InkOut.
+constexpr uint64_t S_ROWS = 64, S_AGENTS = S_ROWS + 32 * RC, S_OUT = S_AGENTS + 1024;
+static __device__ __forceinline__ const InkRow *rows_of(const uint8_t *s) { return (const InkRow *)(s + S_ROWS); }
+
+// With IK_TIMES, a kernel records when its first block starts and its last one ends, in nanoseconds of the GPU clock.
+// Record 48 * kernel + visit at S_TIMES of the step buffer has the complement of the start, and the end.
+constexpr uint64_t S_TIMES = S_OUT + 4096;
+struct Timed {
+#ifdef IK_TIMES
+    // Both are kernel arguments, so they take no registers while the kernel runs.
+    uint8_t *const &s;
+    const Consts &c;
+    static __device__ __forceinline__ unsigned long long now() { unsigned long long t; asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t)); return t; }
+    __device__ __forceinline__ unsigned long long *at() const { return (unsigned long long *)(s + S_TIMES) + 2 * (48 * c.heads + (c.chunk & 0xFFFFu)); }
+    __device__ __forceinline__ Timed(uint8_t *const &s, const Consts &c) : s(s), c(c) { if (threadIdx.x == 0) atomicMax(at(), ~now()); }
+    __device__ __forceinline__ ~Timed() { if (threadIdx.x == 0) atomicMax(at() + 1, now()); }
+#else
+    __device__ __forceinline__ Timed(uint8_t *, const Consts &) {}
+#endif
+};
 
 } // namespace ik
 
-#define IK_ARGS const uint8_t *w, const ik::InkEntry *tab, uint8_t *a, uint8_t *s, Consts c
+#define IK_ARGS const uint8_t *w, uint8_t *a, uint8_t *s, const ik::InkGeo geo, Consts c

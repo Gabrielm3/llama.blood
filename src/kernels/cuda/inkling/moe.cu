@@ -2,7 +2,7 @@
 // gate and up channels in the middle. Layers 0 to 19 have NVFP4 weights (4 bits), layers 20 to 23 MXFP8 (8 bits).
 // Both products run on block-scaled codes in the tensor cores, so inputs are quantized to the same format.
 //
-// route: top 8 experts per row, their weights, and the codes of x.   group: rows by expert, 8 per job.
+// route: top 8 experts per row, their weights, and the codes of x.   group: rows by expert, 8 or 32 per job.
 // up: W13 * x.   act: the activation, scaled by the expert's weight, and its codes.   down: W2 * act.
 #include "ink.cuh"
 
@@ -19,105 +19,146 @@ template <uint32_t WARPS> static __device__ __forceinline__ float block_max(floa
     return v;
 }
 
-// All 32 threads of a warp must call this, also those without values.
-static __device__ __forceinline__ float pair_max(float v) { return fmaxf(v, __shfl_xor_sync(~0u, v, 1)); }
-
-// Quantizes 16 values of a row of N. Block i is values 16i to 16i + 15. For MXFP8, threads 2i and 2i + 1 share a
-// scale, and amax32 is the largest magnitude of both. codes and scales are the row's.
-template <uint32_t N> static __device__ __forceinline__ void quantize(const float *x, uint32_t i, bool fp8, const RowScale &rs, float amax32, uint8_t *codes, uint8_t *scales) {
+// Quantizes a row of N values, of which thread i has 8i to 8i + 7. All 32 threads of a warp must call this, also those
+// past the end of the row. whole is the largest magnitude of the row. codes and scales are the row's.
+template <uint32_t N> static __device__ __forceinline__ void quantize(const float *x, uint32_t i, bool fp8, float whole, uint8_t *codes, uint8_t *scales) {
     uint32_t *out = (uint32_t *)codes;
     if (!fp8) {
-        uint32_t code[2];
-        scales[i] = (uint8_t)quant_nvfp4(x, rs, code);
-        put_code(out, N / 64, 2 * i, code[0]);
-        put_code(out, N / 64, 2 * i + 1, code[1]);
+        uint32_t code;
+        const uint32_t scale = quant_nvfp4(x, RowScale(whole), &code);
+        if (i >= N / 8) return;
+        put_code(out, i, code);
+        if (i % 2 == 0) scales[i / 2] = (uint8_t)scale;
         return;
     }
-    const uint32_t e = mxfp8_exponent(amax32);
+    float m = 0;
 #pragma unroll
-    for (uint32_t k = 0; k < 4; k++)
-        put_code(out, N / 32, 4 * i + k, mxfp8_value(x[4 * k], e) | mxfp8_value(x[4 * k + 1], e) << 8 | mxfp8_value(x[4 * k + 2], e) << 16 | mxfp8_value(x[4 * k + 3], e) << 24);
-    if (i % 2 == 0) scales[i / 2] = (uint8_t)e;
+    for (uint32_t k = 0; k < 8; k++) m = fmaxf(m, fabsf(x[k]));
+    m = fmaxf(m, __shfl_xor_sync(~0u, m, 1));
+    m = fmaxf(m, __shfl_xor_sync(~0u, m, 2));
+    if (i >= N / 8) return;
+    const uint32_t e = mxfp8_exponent(m);
+#pragma unroll
+    for (uint32_t k = 0; k < 2; k++)
+        put_code(out, 2 * i + k, mxfp8_value(x[4 * k], e) | mxfp8_value(x[4 * k + 1], e) << 8 | mxfp8_value(x[4 * k + 2], e) << 16 | mxfp8_value(x[4 * k + 3], e) << 24);
+    if (i % 4 == 0) scales[i / 4] = (uint8_t)e;
 }
 
 } // namespace ik
 
-// grid (rows); block 160
-extern "C" __global__ void ik_route(IK_ARGS) {
+// In a step with one row, it also writes the jobs. grid (rows); block 288
+extern "C" __global__ __launch_bounds__(288) void ik_route(IK_ARGS) {
     using namespace ik;
-    __shared__ float sh[5], key[EXPERTS], z[EXPERTS], ls[TOPK];
+    const Timed timed(s, c);
+    __shared__ float sh[9], ls[TOPK], amax13[EXPERTS];
+    __shared__ __align__(16) float key[EXPERTS];
     __shared__ uint32_t id[TOPK];
     const Visit v(c.chunk & 0xFFFFu);
-    const uint32_t row = blockIdx.x, i = threadIdx.x;
-    if (row >= ((const InkStep *)s)->n_rows) return;
+    const uint32_t row = blockIdx.x, i = threadIdx.x, e = i % EXPERTS;
     const uint8_t *L = w + w_layer(v.layer);
-    const bool fp8 = v.layer >= FP8_LAYER;
-    if (i < EXPERTS) {
-        z[i] = ((const float *)(a + A_RLOG))[row * EXPERTS + i];
-        key[i] = add(__fdiv_rn(1.0f, add(1.0f, expf(-z[i]))), ((const float *)(L + L_GATE_BIAS))[i]);
-    }
-    float x[16] = {}, amax = 0;
-    if (i < D / 16) {
-        const bf16 *in = (const bf16 *)(a + A_MIN) + (uint64_t)row * D + 16 * i;
-        load8(in, x); load8(in + 8, x + 8);
+    float x[8], amax = 0;
+    const uint32_t n_rows = ((const InkStep *)s)->n_rows;
+    load8((const bf16 *)(a + A_MIN) + (uint64_t)row * D + 8 * i, x);
+    const float z = ((const float *)(a + A_RLOG))[row * EXPERTS + e], shift = ((const float *)(L + L_GATE_BIAS))[e];
+    const float most = ((const float *)(L + L_AMAX13))[e], den = *(const float *)(L + L_DEN13);
+    loads_first();
+    if (row >= n_rows) return;
+    const float mine = add(__fdiv_rn(1.0f, add(1.0f, expf(-z))), shift);
+    if (i < EXPERTS) { key[i] = mine; amax13[i] = most; }
 #pragma unroll
-        for (uint32_t k = 0; k < 16; k++) amax = fmaxf(amax, fabsf(x[k]));
-    }
-    const float whole = block_max<5>(amax, sh), pair = pair_max(amax);
-    if (i < D / 16) quantize<D>(x, i, fp8, RowScale(whole), pair, a + A_XC + (uint64_t)row * D, a + A_XS + (uint64_t)row * 144);
+    for (uint32_t k = 0; k < 8; k++) amax = fmaxf(amax, fabsf(x[k]));
+    const float whole = block_max<9>(amax, sh);
     // The rank of expert i. The lower ID wins a tie.
     if (i < EXPERTS) {
         uint32_t rank = 0;
-        for (uint32_t j = 0; j < EXPERTS; j++) rank += key[j] > key[i] || (key[j] == key[i] && j < i);
+#pragma unroll 8
+        for (uint32_t j = 0; j < EXPERTS; j += 4) {
+            const float4 k = *(const float4 *)(key + j);
+            rank += (k.x > mine || (k.x == mine && j < i)) + (k.y > mine || (k.y == mine && j + 1 < i))
+                  + (k.z > mine || (k.z == mine && j + 2 < i)) + (k.w > mine || (k.w == mine && j + 3 < i));
+        }
         if (rank < TOPK) {
             id[rank] = i;
-            ls[rank] = add(fminf(z[i], 0.0f), -log1pf(expf(-fabsf(z[i]))));
+            ls[rank] = add(fminf(z, 0.0f), -log1pf(expf(-fabsf(z))));
         }
     }
+    quantize<D>(x, i, v.layer >= FP8_LAYER, whole, a + A_XC + (uint64_t)row * D, a + A_XS + (uint64_t)row * 144);
     __syncthreads();
     if (i >= TOPK) return;
-    float top = ls[0], e[TOPK];
+    float top = ls[0], p[TOPK];
 #pragma unroll
     for (uint32_t k = 1; k < TOPK; k++) top = fmaxf(top, ls[k]);
 #pragma unroll
-    for (uint32_t k = 0; k < TOPK; k++) e[k] = expf(add(ls[k], -top));
-    const float total = add(add(add(e[0], e[2]), add(e[1], e[3])), add(add(e[4], e[6]), add(e[5], e[7])));
+    for (uint32_t k = 0; k < TOPK; k++) p[k] = expf(add(ls[k], -top));
+    const float total = add(add(add(p[0], p[2]), add(p[1], p[3])), add(add(p[4], p[6]), add(p[5], p[7])));
     const uint32_t at = row * TOPK + i, x_id = id[i];
     ((uint32_t *)(a + A_IDS))[at] = x_id;
     ((float *)(a + A_GAMMA))[at] = mul(expf(add(ls[i], -add(top, logf(total)))), 8.0f);
-    ((float *)(a + A_RS13))[at] = mul(mul(whole, ((const float *)(L + L_AMAX13))[x_id]), __frcp_rn(mul(1536.0f, *(const float *)(L + L_DEN13))));
+    ((float *)(a + A_RS13))[at] = mul(mul(whole, amax13[x_id]), __frcp_rn(mul(1536.0f, den)));
+    if (n_rows == 1) {
+        InkJob &job = ((InkJob *)(a + A_JOBS))[i];
+        job.expert = x_id; job.n = 1; job.slot[0] = i;
+    }
 }
 
-// Lists the rows of each expert, 8 per job, and clears the unused jobs. grid (1); block 128
-extern "C" __global__ void ik_group(IK_ARGS) {
+// Lists the rows of each expert, chunk >> 16 per job (8 or 32), and clears the unused jobs. The order of the rows of an expert is
+// not fixed, and no result depends on it. grid (1); block 512
+extern "C" __global__ __launch_bounds__(512) void ik_group(IK_ARGS) {
     using namespace ik;
-    __shared__ uint8_t of[RC * TOPK];
-    __shared__ uint32_t jobs[EXPERTS];
-    const uint32_t n = ((const InkStep *)s)->n_rows * TOPK, e = threadIdx.x;
-    const uint32_t most = min(c.rows * TOPK, c.rows + EXPERTS); // jobs that the products look at
-    for (uint32_t k = e; k < n; k += EXPERTS) of[k] = (uint8_t)((const uint32_t *)(a + A_IDS))[k];
+    const Timed timed(s, c);
+    __shared__ __align__(16) uint32_t count[EXPERTS];
+    __shared__ uint32_t first[EXPERTS];
+    const uint32_t n = ((const InkStep *)s)->n_rows * TOPK, per = c.chunk >> 16, shift = per == 8 ? 3 : 5, tid = threadIdx.x;
+    InkJob *jobs = (InkJob *)(a + A_JOBS);
+    if (tid < EXPERTS) count[tid] = 0;
     __syncthreads();
-    uint32_t mine = 0, first = 0, total = 0;
-    for (uint32_t k = 0; k < n; k++) mine += of[k] == e;
-    jobs[e] = (mine + 7) / 8;
+    constexpr uint32_t EACH = RC * TOPK / 512;
+    uint32_t id[EACH]; // the expert of a slot, and from bit 8 on the place among the slots of that expert
+#pragma unroll
+    for (uint32_t k = 0; k < EACH; k++) id[k] = ((const uint32_t *)(a + A_IDS))[tid + 512 * k];
+    loads_first();
+#pragma unroll
+    for (uint32_t k = 0; k < EACH; k++)
+        if (tid + 512 * k < n) id[k] |= atomicAdd(&count[id[k]], 1) << 8;
     __syncthreads();
-    for (uint32_t k = 0; k < EXPERTS; k++) { first += k < e ? jobs[k] : 0; total += jobs[k]; }
-    InkJob *out = (InkJob *)(a + A_JOBS);
-    uint32_t seen = 0;
-    if (mine)
-        for (uint32_t k = 0; k < n; k++)
-            if (of[k] == e) {
-                InkJob &j = out[first + seen / 8];
-                if (seen % 8 == 0) { j.expert = e; j.n = min(mine - seen, 8u); }
-                j.slot[seen++ % 8] = k;
-            }
-    for (uint32_t k = total + e; k < most; k += EXPERTS) out[k].n = 0;
+    uint32_t total = 0;
+    if (tid < EXPERTS) {
+        const uint32_t mine = (count[tid] + per - 1) >> shift;
+        uint32_t before = 0;
+#pragma unroll 8
+        for (uint32_t e = 0; e < EXPERTS; e += 4) {
+            const uint4 x = *(const uint4 *)(count + e);
+            const uint32_t k[4] = {(x.x + per - 1) >> shift, (x.y + per - 1) >> shift, (x.z + per - 1) >> shift, (x.w + per - 1) >> shift};
+#pragma unroll
+            for (uint32_t i = 0; i < 4; i++) { before += e + i < tid ? k[i] : 0; total += k[i]; }
+        }
+        first[tid] = before;
+        for (uint32_t k = 0; k < mine; k++) {
+            jobs[before + k].expert = tid;
+            jobs[before + k].n = min(count[tid] - k * per, per);
+        }
+        for (uint32_t k = total + tid; k < JOBS; k += EXPERTS) jobs[k].n = 0;
+    }
+    __syncthreads();
+#pragma unroll
+    for (uint32_t k = 0; k < EACH; k++)
+        if (tid + 512 * k < n) jobs[first[id[k] & 255] + (id[k] >> 8 >> shift)].slot[id[k] >> 8 & (per - 1)] = tid + 512 * k;
 }
 
 namespace ik {
 
-// One panel of 16 outputs per warp for the rows of a job. U is the number of chunks in flight.
-template <bool FP8, bool DOWN, uint32_t U> static __device__ __forceinline__ void expert_product(const uint8_t *w, uint8_t *a, const Consts &c) {
+// One word, or two at an even index, or zeros.
+template <bool TWO> static __device__ __forceinline__ void load_words(const uint32_t *p, bool wanted, uint32_t *out) {
+    if (TWO) {
+        const uint2 x = wanted ? *(const uint2 *)p : make_uint2(0, 0);
+        out[0] = x.x; out[1] = x.y;
+    } else {
+        out[0] = wanted ? *p : 0;
+    }
+}
+
+// One panel of 16 outputs per warp, for the up to 8 * GROUPS rows of a job. U is the number of chunks in flight.
+template <bool FP8, bool DOWN, uint32_t GROUPS, uint32_t U> static __device__ __forceinline__ void expert_product(const uint8_t *w, uint8_t *a, const Consts &c) {
     constexpr uint32_t K = DOWN ? NE : D, CH = FP8 ? K / 32 : K / 64, SCALES = FP8 ? CH : 4 * CH, PER = FP8 ? 4 : 1;
     static_assert(CH % U == 0 && U % PER == 0, "whole batches");
     const InkJob &job = ((const InkJob *)(a + A_JOBS))[blockIdx.y];
@@ -125,83 +166,97 @@ template <bool FP8, bool DOWN, uint32_t U> static __device__ __forceinline__ voi
     if (n == 0) return;
     const uint8_t *L = w + w_layer(Visit(c.chunk & 0xFFFFu).layer);
     const uint32_t panel = blockIdx.x * 4 + threadIdx.x / 32, lane = threadIdx.x % 32, g = lane / 4, t = lane % 4;
-    const uint32_t out_row = job.expert * D + 16 * panel, slot = g < n ? job.slot[g] : 0;
+    const uint32_t out_row = job.expert * D + 16 * panel;
     const uint8_t *code = L + (DOWN ? l_w2(FP8) : L_W13) + (uint64_t)(out_row / 16) * CH * 512 + 16 * lane;
     const uint8_t *scale = L + (DOWN ? l_s2(FP8) : l_s13(FP8)) + (uint64_t)(out_row + g + 8 * t) * SCALES;
-    const uint8_t *x = DOWN ? a + A_AC + (uint64_t)slot * NE : a + A_XC + (uint64_t)(slot / 8) * D;
-    const uint8_t *xs = DOWN ? a + A_AS + (uint64_t)slot * 72 : a + A_XS + (uint64_t)(slot / 8) * 144;
-    const uint2 *xt = (const uint2 *)x + t * CH;
-    float acc[4] = {};
+    const uint2 *xt[GROUPS];
+    const uint32_t *xs[GROUPS];
+    float acc[GROUPS][4] = {};
+#pragma unroll
+    for (uint32_t j = 0; j < GROUPS; j++) {
+        const uint32_t slot = job.slot[g + 8 * j < n ? g + 8 * j : 0]; // a missing row repeats the first one
+        xt[j] = (const uint2 *)(DOWN ? a + A_AC + (uint64_t)slot * NE : a + A_XC + (uint64_t)(slot / 8) * D) + t;
+        xs[j] = (const uint32_t *)(DOWN ? a + A_AS + (uint64_t)slot * 72 : a + A_XS + (uint64_t)(slot / 8) * 144);
+    }
     for (uint32_t c0 = 0; c0 < CH; c0 += U) {
         uint4 p[U];
-        uint2 b[U];
-        uint32_t sa[U / PER], sb[U / PER];
+        uint2 b[GROUPS][U];
+        uint32_t sa[U / PER], sb[GROUPS][U / PER];
 #pragma unroll
         for (uint32_t i = 0; i < U; i++) {
             p[i] = *(const uint4 *)(code + (uint64_t)(c0 + i) * 512);
-            b[i] = g < n ? xt[c0 + i] : make_uint2(0, 0);
+#pragma unroll
+            for (uint32_t j = 0; j < GROUPS; j++) b[j][i] = xt[j][(c0 + i) * 4];
         }
 #pragma unroll
-        for (uint32_t i = 0; i < U / PER; i++) {
-            sa[i] = t < 2 ? ((const uint32_t *)scale)[c0 / PER + i] : 0;
-            sb[i] = t == 0 && g < n ? ((const uint32_t *)xs)[c0 / PER + i] : 0;
+        for (uint32_t i = 0; i < U / PER; i += FP8 ? 1 : 2) {
+            load_words<!FP8>((const uint32_t *)scale + c0 / PER + i, t < 2, sa + i);
+#pragma unroll
+            for (uint32_t j = 0; j < GROUPS; j++) load_words<!FP8>(xs[j] + c0 / PER + i, t == 0, sb[j] + i);
         }
         loads_first();
 #pragma unroll
-        for (uint32_t i = 0; i < U; i++) {
-            const uint32_t bb[2] = {b[i].x, b[i].y};
-            if (FP8) mma_mxfp8(acc, (const uint32_t *)&p[i], bb, sa[i / PER] >> 8 * (i % PER) & 255u, sb[i / PER] >> 8 * (i % PER) & 255u);
-            else mma_nvfp4(acc, (const uint32_t *)&p[i], bb, sa[i / PER], sb[i / PER]);
+        for (uint32_t j = 0; j < GROUPS; j++) {
+            if (8 * j >= n) break;
+#pragma unroll
+            for (uint32_t i = 0; i < U; i++) {
+                const uint32_t bb[2] = {b[j][i].x, b[j][i].y};
+                if (FP8) mma_mxfp8(acc[j], (const uint32_t *)&p[i], bb, sa[i / PER] >> 8 * (i % PER) & 255u, sb[j][i / PER] >> 8 * (i % PER) & 255u);
+                else mma_nvfp4(acc[j], (const uint32_t *)&p[i], bb, sa[i / PER], sb[j][i / PER]);
+            }
         }
     }
     bf16 *y = (bf16 *)(a + (DOWN ? A_O2 : A_O13));
     const float *rs = (const float *)(a + (DOWN ? A_RS2 : A_RS13));
 #pragma unroll
-    for (uint32_t i = 0; i < 2; i++) {
-        if (2 * t + i >= n) continue;
-        const uint32_t to = job.slot[2 * t + i];
+    for (uint32_t i = 0; i < 2 * GROUPS; i++) {
+        const uint32_t k = i / 2 * 8 + 2 * t + i % 2;
+        if (k >= n) continue;
+        const uint32_t to = job.slot[k];
         const float f = FP8 ? 1.0f : rs[to];
-        y[(uint64_t)to * D + 16 * panel + g] = (bf16)to_bf(FP8 ? acc[i] : mul(acc[i], f));
-        y[(uint64_t)to * D + 16 * panel + g + 8] = (bf16)to_bf(FP8 ? acc[2 + i] : mul(acc[2 + i], f));
+        y[(uint64_t)to * D + 16 * panel + g] = (bf16)to_bf(FP8 ? acc[i / 2][i % 2] : mul(acc[i / 2][i % 2], f));
+        y[(uint64_t)to * D + 16 * panel + g + 8] = (bf16)to_bf(FP8 ? acc[i / 2][2 + i % 2] : mul(acc[i / 2][2 + i % 2], f));
     }
 }
 
 } // namespace ik
 
-// grid (36, jobs); block 128
-extern "C" __global__ void ik_up_nv4(IK_ARGS) { ik::expert_product<false, false, 18>(w, a, c); }
-extern "C" __global__ void ik_up_mx8(IK_ARGS) { ik::expert_product<true, false, 24>(w, a, c); }
-extern "C" __global__ void ik_down_nv4(IK_ARGS) { ik::expert_product<false, true, 18>(w, a, c); }
-extern "C" __global__ void ik_down_mx8(IK_ARGS) { ik::expert_product<true, true, 12>(w, a, c); }
+// _t1 for jobs of up to 8 rows, _t4 for up to 32. grid (36, jobs); block 128
+#define IK_EXPERT(name, FP8, DOWN, GROUPS, U) \
+    extern "C" __global__ void name(IK_ARGS) { const ik::Timed timed(s, c); ik::expert_product<FP8, DOWN, GROUPS, U>(w, a, c); }
+IK_EXPERT(ik_up_nv4_t1, false, false, 1, 18)
+IK_EXPERT(ik_up_nv4_t4, false, false, 4, 6)
+IK_EXPERT(ik_up_mx8_t1, true, false, 1, 24)
+IK_EXPERT(ik_up_mx8_t4, true, false, 4, 8)
+IK_EXPERT(ik_down_nv4_t1, false, true, 1, 18)
+IK_EXPERT(ik_down_nv4_t4, false, true, 4, 6)
+IK_EXPERT(ik_down_mx8_t1, true, true, 1, 12)
+IK_EXPERT(ik_down_mx8_t4, true, true, 4, 4)
 
-// 4 tanh(gate / 4) * sigmoid(gate) * 25 tanh(up / 25) * weight. grid (8, rows); block 96, of which 72 work
+// 4 tanh(gate / 4) * sigmoid(gate) * 25 tanh(up / 25) * weight. grid (8, rows); block 160, of which 144 have values
 extern "C" __global__ void ik_act(IK_ARGS) {
     using namespace ik;
-    __shared__ float sh[3];
+    const Timed timed(s, c);
+    __shared__ float sh[5];
     const Visit v(c.chunk & 0xFFFFu);
     const uint32_t row = blockIdx.y, at = row * TOPK + blockIdx.x, i = threadIdx.x;
-    if (row >= ((const InkStep *)s)->n_rows) return;
     const uint8_t *L = w + w_layer(v.layer);
+    const bf16 *in = (const bf16 *)(a + A_O13) + (uint64_t)at * D + 16 * min(i, NE / 8 - 1);
+    float x[16], y[8], amax = 0;
+    load8(in, x); load8(in + 8, x + 8);
+    const float gamma = ((const float *)(a + A_GAMMA))[at], den = *(const float *)(L + L_DEN2);
+    const uint32_t e = ((const uint32_t *)(a + A_IDS))[at], n_rows = ((const InkStep *)s)->n_rows;
+    loads_first();
+    if (row >= n_rows) return;
     auto tanh_a = [](float x) { float r; asm("tanh.approx.f32 %0, %1;" : "=f"(r) : "f"(x)); return r; };
-    float y[16] = {}, amax = 0;
-    if (i < NE / 16) {
-        const float gamma = ((const float *)(a + A_GAMMA))[at];
-        const bf16 *in = (const bf16 *)(a + A_O13) + (uint64_t)at * D + 32 * i;
-        float x[32];
 #pragma unroll
-        for (uint32_t k = 0; k < 4; k++) load8(in + 8 * k, x + 8 * k);
-#pragma unroll
-        for (uint32_t k = 0; k < 16; k++) {
-            const float gate = x[2 * k], up = x[2 * k + 1];
-            const float capped = mul(4.0f, tanh_a(mul(gate, 0.25f))), wide = mul(25.0f, tanh_a(__fdiv_rn(up, 25.0f)));
-            y[k] = round_bf(mul(mul(mul(capped, sigmoid_a(gate)), wide), gamma));
-            amax = fmaxf(amax, fabsf(y[k]));
-        }
+    for (uint32_t k = 0; k < 8; k++) {
+        const float gate = x[2 * k], up = x[2 * k + 1];
+        const float capped = mul(4.0f, tanh_a(mul(gate, 0.25f))), wide = mul(25.0f, tanh_a(mul(up, 0.04f)));
+        y[k] = i < NE / 8 ? round_bf(mul(mul(mul(capped, sigmoid_a(gate)), wide), gamma)) : 0.0f;
+        amax = fmaxf(amax, fabsf(y[k]));
     }
-    const float whole = block_max<3>(amax, sh), pair = pair_max(amax);
-    if (i < NE / 16) quantize<NE>(y, i, v.layer >= FP8_LAYER, RowScale(whole), pair, a + A_AC + (uint64_t)at * NE, a + A_AS + (uint64_t)at * 72);
-    if (i == 0) {
-        const uint32_t e = ((const uint32_t *)(a + A_IDS))[at];
-        ((float *)(a + A_RS2))[at] = mul(mul(whole, ((const float *)(L + L_AMAX2))[e]), __frcp_rn(mul(1536.0f, *(const float *)(L + L_DEN2))));
-    }
+    const float whole = block_max<5>(amax, sh);
+    quantize<NE>(y, i, v.layer >= FP8_LAYER, whole, a + A_AC + (uint64_t)at * NE, a + A_AS + (uint64_t)at * 72);
+    if (i == 0) ((float *)(a + A_RS2))[at] = mul(mul(whole, ((const float *)(L + L_AMAX2))[e]), __frcp_rn(mul(1536.0f, den)));
 }

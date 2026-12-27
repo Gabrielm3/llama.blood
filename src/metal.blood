@@ -145,6 +145,9 @@ pub fn Enc.params(e: Enc, index: u32, words: [u32]) needs { GpuSys } fails { Gpu
     check(GpuSys.bc_enc_u32s(e.enc, index, words))?
 }
 
+/// Memory that the threads of a block share, on top of what the kernel declares. It holds until the next `pipe`.
+pub fn Enc.shared_mem(e: Enc, bytes: u64) needs { GpuSys } fails { GpuError } { check(GpuSys.bc_enc_threadgroup_mem(e.enc, 0, bytes))? }
+
 pub fn Enc.dispatch(e: Enc, groups: [u32; 3], threads: [u32; 3]) needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_enc_dispatch(e.enc, groups[0], groups[1], groups[2], threads[0], threads[1], threads[2]))?
 }

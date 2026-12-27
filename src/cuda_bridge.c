@@ -42,7 +42,7 @@ typedef struct { // CUDA_KERNEL_NODE_PARAMS_v2
     void *kern;
     CUcontext ctx;
 } bc_node_params;
-enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1 };
+enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1, CU_FUNC_MAX_DYNAMIC_SHARED = 8 };
 
 #define BC_CUDA_API(X)                                                                              \
     X(cuInit, "cuInit", (unsigned))                                                                 \
@@ -68,6 +68,7 @@ enum { CU_FUNC_MAX_THREADS = 0, CU_FUNC_SHARED_BYTES = 1 };
     X(cuModuleUnload, "cuModuleUnload", (CUmodule))                                                 \
     X(cuModuleGetFunction, "cuModuleGetFunction", (CUfunction *, CUmodule, const char *))           \
     X(cuFuncGetAttribute, "cuFuncGetAttribute", (int *, int, CUfunction))                           \
+    X(cuFuncSetAttribute, "cuFuncSetAttribute", (CUfunction, int, int))                             \
     X(cuFuncGetParamInfo, "cuFuncGetParamInfo", (CUfunction, size_t, size_t *, size_t *))           \
     X(cuLaunchKernel, "cuLaunchKernel", (CUfunction, unsigned, unsigned, unsigned, unsigned,        \
                                          unsigned, unsigned, unsigned, CUstream, void **, void **)) \
@@ -135,13 +136,15 @@ enum { BC_DEV = 0xB1D0, BC_QUEUE, BC_BUF, BC_LIB, BC_PIPE, BC_CB, BC_ENC };
 typedef struct { uint32_t kind; atomic_uint refs; CUdevice id; CUcontext ctx; uint64_t total; _Atomic uint64_t allocated; } bc_dev;
 typedef struct { uint32_t kind; bc_dev *dev; CUdeviceptr ptr; uint64_t len; uint8_t *map; } bc_buf; // map: host view of a model file
 typedef struct { uint32_t kind; atomic_uint refs; bc_dev *dev; CUmodule mod; } bc_lib;
-typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; uint32_t max_threads, shared_bytes, n_args, words_mask, req_tx, req_ty, req_tz, arg_bytes[BC_SLOTS + 1]; } bc_pipe;
+typedef struct { uint32_t kind; bc_lib *lib; CUfunction fn; uint32_t consts[5]; uint32_t side, max_threads, shared_bytes, dynamic_bytes, n_args, words_mask, req_tx, req_ty, req_tz, arg_bytes[BC_SLOTS + 1]; } bc_pipe;
 
 // Dispatches are kept as a list and launched at commit, as on Metal. A decode step commits the same list
 // every time, because its inputs change in place, so the second time a list comes it is made into a CUDA
 // graph, and from then on one call launches all of it. In a graph, the kernels between two barriers run at
 // the same time. The list is compared as bytes, so a node has no padding and unused bytes are zero.
+// No kernel waits for ik_fetch, which only warms the L2 cache: its nodes have BC_SIDE in `group`.
 enum { BC_ARG_BYTES = 160, BC_GRAPHS = 4 };
+#define BC_SIDE 0x80000000u
 typedef struct {
     CUfunction fn;
     uint32_t grid[3], block[3], shared_bytes, group; // group: barriers before it
@@ -397,20 +400,22 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
     return bc_fail("built without CUDA kernels: run tools/build_cuda.sh, then build again");
 #endif
 }
-// The Inkling 2 kernels take 4 buffers. Their block sizes, from kernels/cuda/inkling/*.cu.
+// The Inkling 2 kernels take 3 buffers and InkGeo. Their block sizes, from kernels/cuda/inkling/*.cu.
 static const struct { const char *name; uint32_t block; } bc_ink[] = {
-    {"ik_pack", 256}, {"ik_pack_check", 256}, {"ik_layout", 256}, {"ik_embed", 288}, {"ik_mid", 288}, {"ik_post", 288}, {"ik_ctrl_down", 256},
-    {"ik_ctrl_up", 128}, {"ik_ctrl_blend", 288}, {"ik_proj_t1", 128}, {"ik_proj_t4", 128}, {"ik_pro", 128}, {"ik_attn_shared_b5", 64},
-    {"ik_attn_shared_b8", 128}, {"ik_attn_shared_b16", 192}, {"ik_attn_own", 64}, {"ik_merge", 96}, {"ik_wo_t1", 128}, {"ik_wo_t4", 128},
-    {"ik_router_t1", 128}, {"ik_router_t4", 128}, {"ik_route", 160}, {"ik_group", 128}, {"ik_up_nv4", 128}, {"ik_up_mx8", 128}, {"ik_act", 96},
-    {"ik_down_nv4", 128}, {"ik_down_mx8", 128}, {"ik_head_t1", 128}, {"ik_head_t4", 128}, {"ik_argmax", 1024},
+    {"ik_pack", 256}, {"ik_pack_check", 256}, {"ik_layout", 256}, {"ik_embed", 288}, {"ik_mid", 288}, {"ik_sum", 288}, {"ik_post", 288},
+    {"ik_ctrl_down_t1", 256}, {"ik_ctrl_down_t4", 256}, {"ik_ctrl_up_t1", 128}, {"ik_ctrl_up_t8", 128}, {"ik_ctrl_blend", 288},
+    {"ik_proj_t1", 128}, {"ik_proj_t4", 128}, {"ik_proj_t8", 128}, {"ik_wo_t1", 128}, {"ik_wo_t4", 128}, {"ik_wo_t8", 128},
+    {"ik_router_t1", 128}, {"ik_router_t4", 128}, {"ik_router_t8", 128}, {"ik_head_t1", 128}, {"ik_head_t4", 128}, {"ik_head_t8", 128},
+    {"ik_pro", 128}, {"ik_attn_shared", 128}, {"ik_attn_wide", 128}, {"ik_attn_own", 128}, {"ik_attn_run", 256}, {"ik_merge", 96},
+    {"ik_route", 288}, {"ik_group", 512}, {"ik_act", 160}, {"ik_up_nv4_t1", 128}, {"ik_up_nv4_t4", 128}, {"ik_up_mx8_t1", 128}, {"ik_up_mx8_t4", 128},
+    {"ik_down_nv4_t1", 128}, {"ik_down_nv4_t4", 128}, {"ik_down_mx8_t1", 128}, {"ik_down_mx8_t4", 128}, {"ik_fetch", 64}, {"ik_argmax", 256},
 };
 // Maps each kernel name to its parameter-vs-buffer bitmask and required block geometry (matches common.cuh).
 static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t *words_mask,
                               uint32_t *req_tx, uint32_t *req_ty, uint32_t *req_tz) {
     *req_ty = 1; *req_tz = 1;
     for (size_t i = 0; i < sizeof bc_ink / sizeof bc_ink[0]; i++)
-        if (strcmp(s, bc_ink[i].name) == 0) { *words_mask = 0; *req_tx = bc_ink[i].block; return 1; }
+        if (strcmp(s, bc_ink[i].name) == 0) { *words_mask = 1u << 3; *req_tx = bc_ink[i].block; return 1; }
     if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strncmp(s, "mul_mm_dec_", 11) == 0) {
         *words_mask = 1u << 3;
@@ -464,6 +469,11 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     int threads = 0, shared = 0;
     CU_TRY(cu.cuFuncGetAttribute(&threads, CU_FUNC_MAX_THREADS, fn), "cuFuncGetAttribute");
     CU_TRY(cu.cuFuncGetAttribute(&shared, CU_FUNC_SHARED_BYTES, fn), "cuFuncGetAttribute");
+    if ((uint64_t)req_tx * req_ty * req_tz > (uint32_t)threads) {
+        char what[192];
+        snprintf(what, sizeof what, "%s: blocks of %u threads, and its registers allow %d", s, req_tx * req_ty * req_tz, threads);
+        return bc_fail(what);
+    }
     // The argument sizes the kernel declares. Consts is last and no other argument has its size, so the
     // walk stops there: asking for an index past the end is an API error that memcheck reports.
     uint32_t n_args = 0, arg_bytes[BC_SLOTS + 1];
@@ -479,7 +489,7 @@ int32_t bc_pipeline_new(uint64_t dev, uint64_t lib, const uint8_t *name, size_t 
     p->words_mask = words_mask;
     p->req_tx = req_tx; p->req_ty = req_ty; p->req_tz = req_tz;
     memcpy(p->arg_bytes, arg_bytes, n_args * sizeof arg_bytes[0]);
-    p->kind = BC_PIPE; p->lib = l; p->fn = fn;
+    p->kind = BC_PIPE; p->lib = l; p->fn = fn; p->side = strcmp(s, "ik_fetch") == 0 ? BC_SIDE : 0;
     p->max_threads = (uint32_t)threads; p->shared_bytes = (uint32_t)shared;
     atomic_fetch_add(&l->refs, 1);
     memcpy(p->consts, c_vals, sizeof c_vals);
@@ -579,6 +589,11 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
         snprintf(msg, sizeof msg, "bad block size (%u,%u,%u), kernel requires (%u,%u,%u)", tx, ty, tz, p->req_tx, p->req_ty, p->req_tz);
         return bc_fail(msg);
     }
+    // A launch with over 48 KB of dynamic shared memory fails unless the function allows it.
+    if (e->shared_bytes > p->dynamic_bytes) {
+        CU_TRY(cu.cuFuncSetAttribute(p->fn, CU_FUNC_MAX_DYNAMIC_SHARED, (int)e->shared_bytes), "cuFuncSetAttribute");
+        p->dynamic_bytes = e->shared_bytes;
+    }
     bc_list *l = &c->list;
     if (l->n == l->cap) {
         const uint32_t cap = l->cap ? 2 * l->cap : 256;
@@ -588,7 +603,7 @@ int32_t bc_enc_dispatch(uint64_t enc, uint32_t gx, uint32_t gy, uint32_t gz, uin
     }
     bc_node *k = &l->nodes[l->n];
     memset(k, 0, sizeof *k);
-    k->fn = p->fn; k->shared_bytes = e->shared_bytes; k->group = c->group; k->n_args = n + 1;
+    k->fn = p->fn; k->shared_bytes = e->shared_bytes; k->group = c->group | p->side; k->n_args = n + 1;
     k->grid[0] = gx; k->grid[1] = gy; k->grid[2] = gz;
     k->block[0] = tx; k->block[1] = ty; k->block[2] = tz;
     uint32_t at = 0;
@@ -607,7 +622,7 @@ int32_t bc_enc_barrier(uint64_t enc) {
     bc_enc *e = bc_get(enc, BC_ENC);
     if (!e) return bc_fail("not an encoder");
     bc_cb *c = e->cb;
-    if (c->list.n && c->list.nodes[c->list.n - 1].group == c->group) c->group++;
+    if (c->list.n && (c->list.nodes[c->list.n - 1].group & ~BC_SIDE) == c->group) c->group++;
     return 0;
 }
 
@@ -620,21 +635,21 @@ static void bc_graph_drop(bc_graph *g) {
     free(g->list.nodes);
     *g = (bc_graph){0};
 }
-// Every node waits for all nodes of the group before its own.
+// Every node waits for the nodes of the group before its own, except those with BC_SIDE.
 static CUresult bc_graph_build(const bc_list *l, CUgraphExec *exec) {
     CUgraph graph = NULL;
-    CUgraphNode *ids = calloc(l->n, sizeof *ids);
+    CUgraphNode *ids = calloc(l->n, sizeof *ids), side; // ids: the nodes that others wait for
     if (!ids) return 2; // CUDA_ERROR_OUT_OF_MEMORY
     CUresult r = cu.cuGraphCreate(&graph, 0);
-    uint32_t prev = 0, first = 0; // the group before is prev to first - 1, and this one starts at first
+    uint32_t prev = 0, first = 0, n = 0, group = 0; // the group before is prev to first - 1, and this one starts at first
     for (uint32_t i = 0; r == 0 && i < l->n; i++) {
         bc_node *k = &l->nodes[i];
-        if (k->group != l->nodes[first].group) { prev = first; first = i; }
+        if ((k->group & ~BC_SIDE) != group) { group = k->group & ~BC_SIDE; prev = first; first = n; }
         void *args[BC_SLOTS + 1];
         bc_node_args(k, args);
         const bc_node_params np = { .fn = k->fn, .gx = k->grid[0], .gy = k->grid[1], .gz = k->grid[2],
             .tx = k->block[0], .ty = k->block[1], .tz = k->block[2], .shared_bytes = k->shared_bytes, .args = args };
-        r = cu.cuGraphAddKernelNode(&ids[i], graph, ids + prev, first - prev, &np);
+        r = cu.cuGraphAddKernelNode(k->group & BC_SIDE ? &side : &ids[n++], graph, ids + prev, first - prev, &np);
     }
     if (r == 0) r = cu.cuGraphInstantiate(exec, graph, 0);
     if (graph) cu.cuGraphDestroy(graph);

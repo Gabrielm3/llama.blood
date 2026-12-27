@@ -21,8 +21,7 @@ priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u3
     // The last token of each prompt goes through the first decode step.
     let np: u64 = 0
     while np + 1 < least && all_have(prompts, np) { np += 1 }
-    let gr = InkGraph.open(m, np, na, most - np + n.to_u64(), 8)?
-    if na > 8 { gr.wide = 16 }
+    let gr = InkGraph.open(m, np, na, most - np + n.to_u64())?
     let vram = g.info(2)
     let t0 = std.perf.now_ns()
     gr.fill(INK_PREFIX, 0, prompts[0][0..np], 0, INK_FILL)?

@@ -52,7 +52,7 @@ def lines(path):
 
 def jobs(cases_path, out):
     c = json.load(open(cases_path))
-    base = dict(op="run", name="", inject="", ids=[], prefix=[], suffixes=[], n=0, private_kv=False, logits=False, wide=8, profile=0)
+    base = dict(op="run", name="", inject="", ids=[], prefix=[], suffixes=[], n=0, private_kv=False, logits=False, profile=0, times=False)
     job = lambda **k: {**base, **k}
     run = lambda name, prefix, suffixes, n, **k: job(name=name, prefix=prefix, suffixes=suffixes, n=n, **k)
     os.makedirs(out, exist_ok=True)
@@ -69,23 +69,26 @@ def jobs(cases_path, out):
     greedy4 = [run(f"greedy_4k{i}", p4, [suf[i]], 64) for i in range(2)]
     write("smoke", [trace, sublayers, logits, teacher[0], run("greedy0", c["greedy"][0][:-1], [c["greedy"][0][-1:]], 16)])
     write("parity", [trace, sublayers, logits, *teacher, *greedy, *greedy4])
-    write("speed", [run("short", c["greedy"][0][:-1], [c["greedy"][0][-1:]], 136, profile=8)]
-          + [run(f"{k}_c{n}", p, suf[:n], 136, wide=16 if n == 16 else 8, profile=8) for k, p in (("4k", p4), ("32k", p32)) for n in (1, 4, 8, 16)]
-          + [run(f"{k}_c16_b8", p, suf, 128, wide=8) for k, p in (("4k", p4), ("32k", p32))])
+    write("speed", [run("short", c["greedy"][0][:-1], [c["greedy"][0][-1:]], 128)]
+          + [run(f"{k}_c{n}", p, suf[:n], 128) for k, p in (("4k", p4), ("32k", p32)) for n in (1, 4, 8, 16)])
     # The same steps through replayed CUDA graphs, and launched kernel by kernel (all but the first).
     write("replay", [run("replay", p4[:300], suf[:4], 64), run("direct", p4[:300], suf[:4], 64, profile=63)])
-    write("vram", [run("32k_c16", p32, suf[:16], 32, wide=16)])
-    write("shared", [run(f"{m}_c{n}{w}", p4[:3000], suf[:n], 48, private_kv=m == "private", wide=16 if w else 8)
-                     for n in (1, 2, 4, 8, 16) for m, w in ((("private", ""), ("shared", ""), ("shared", "_b16")) if n == 16 else (("private", ""), ("shared", "")))])
+    write("times", [run("times_" + k, p, suf[:n], 16, times=True) for k, p, n in (("short_c1", c["greedy"][0][:-1], 1), ("32k_c1", p32, 1), ("32k_c16", p32, 16))])
+    write("vram", [run("32k_c16", p32, suf[:16], 32)])
+    # The 32K prompt 4 times over. The last copy must not change what the model can read in the first.
+    write("long", [run(f"128k_c{n}", p32 * 4, suf[:n], 32) for n in (1, 16)])
+    # A private copy of the prefix goes through the kernel for many rows of one stream, and a shared one through leaves.
+    write("shared", [run(f"{m}_c{n}", p4[:3000], suf[:n], 48, private_kv=m == "private") for n in (1, 2, 4, 8, 16) for m in ("private", "shared")]
+          + [run("long_private_c1", p32, suf[:1], 32, private_kv=True)] + [run(f"long_c{n}", p32, suf[:n], 32) for n in (1, 6, 16)])
     fill = lambda n: job(op="hidden", name="san_fill", ids=p4[:n], logits=True)
     private = lambda n, agents: run("san_private", p4[:n], suf[:agents], 2, private_kv=True)
     # Past 128 rows, past 256 keys in the prefix and in a tail, and past 8 agents.
-    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2, wide=16), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2)])
-    write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2, wide=16), private(40, 2)])
-    write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2, wide=16), private(40, 2)])
+    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2)])
+    write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2)])
+    write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2)])
     two = [x[:2] for x in suf[:2]]
     # 9 rows reach the kernels for many rows, with blocks of 8 and of 16. 3 rows reach those for few.
-    write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2, wide=16), run("san_shared5", p4[:3], two, 1)])
+    write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2), run("san_shared5", p4[:3], two, 1)])
 
 
 def nrmse(ours, ref):
@@ -133,6 +136,10 @@ def trace(ref_dir, out, name="trace"):
             break
         xin = load(v, "in", 3)
         row = {f"in_{s}": nrmse(xin[i], r[f"attn_in_{s}"][0]) for i, s in enumerate("qkv") if f"attn_in_{s}" in r}
+        if name == "sublayers":  # what our kernels made, before the reference inputs replaced it
+            made = load(v, "made_in", 3)
+            row |= {f"made_{s}": nrmse(made[i], r[f"attn_in_{s}"][0]) for i, s in enumerate("qkv") if f"attn_in_{s}" in r}
+            row["made_min"] = nrmse(load(v, "made_min")[0], r["mlp_in"][0])
         row["wo"] = nrmse(load(v, "wo")[0], r["attn_wo"][0])
         row["aout"] = nrmse(load(v, "aout")[0], r["aout"][0])
         row["min"] = nrmse(load(v, "min")[0], r["mlp_in"][0])
@@ -142,6 +149,8 @@ def trace(ref_dir, out, name="trace"):
         for k, x in row.items():
             worst[k] = max(worst.get(k, (0, 0)), (x, v))
     print("worst", {k: (round(x, 5), f"visit {v}") for k, (x, v) in worst.items()})
+    if name == "sublayers":
+        print("sublayers:", "PASS" if max(x for x, _ in worst.values()) <= 0.005 else "FAIL")
     return worst
 
 
@@ -181,6 +190,10 @@ def teacher(ref_dir, out, model, cases):
         x = np.concatenate(x)
         d = x - base
         print(f"loss of {k}: {x.mean():.5f}, difference {d.mean():+.5f} +- {d.std() / len(d) ** 0.5:.5f} (standard error)")
+    if "reference, decode path" in runs:
+        ratio = r["reference -> ours"]["kl_mean"] / r["reference -> reference, decode path"]["kl_mean"]
+        worse = float(np.concatenate(loss["ours"]).mean() - base.mean())
+        print(f"teacher: mean KL is {ratio:.3f} times that of the reference against itself, loss {worse:+.5f}:", "PASS" if ratio <= 1.15 and worse <= 0.005 else "FAIL")
     return r
 
 
@@ -212,12 +225,17 @@ def shared(out, name="shared"):
     for k, x in ours.items():
         if not k.startswith("shared"):
             continue
-        p = ours["private" + k[len("shared"):].replace("_b16", "")]
+        p = ours["private" + k[len("shared"):]]
         same = x["tokens"] == p["tokens"]
         gap = max(abs(a - b) for u, v in zip(x["margins"], p["margins"]) for a, b in zip(u, v))
         solo = ours["private_c1"]["tokens"][0] == x["tokens"][0]
         bad += not same or not solo
         print(f"{k}: tokens equal to private {same}, largest margin gap {gap:.6f}, agent 0 equal to C=1 {solo}")
+    solo = ours["long_private_c1"]
+    for k in ("long_c1", "long_c6", "long_c16"):
+        same = ours[k]["tokens"][0] == solo["tokens"][0] and ours[k]["margins"][0] == solo["margins"][0]
+        bad += not same
+        print(f"{k}: tokens and margins of agent 0 equal to a private copy {same}")
     print("shared:", "PASS" if not bad else "FAIL")
 
 
@@ -228,5 +246,34 @@ def replay(out):
     print("replay:", "PASS" if same and a["steps"] == 64 and b["steps"] == 1 else "FAIL")
 
 
+KERNELS = ("ctrl_down_t1 ctrl_down_t4 ctrl_up_t1 ctrl_up_t8 ctrl_blend mlp_down_t1 mlp_down_t4 mlp_up_t1 mlp_up_t8 mlp_blend proj_t1 proj_t4 proj_t8 pro shared wide own run merge "
+           "wo_t1 wo_t4 wo_t8 mid router_t1 router_t4 router_t8 route group_8 group_32 up_t1 up_t4 act down_t1 down_t4 sum post post_summed fetch_next fetch_down proj_qkv_t1 proj_gate_t1 proj_qkv_t4 proj_gate_t4 "
+           "embed head_t1 head_t4 head_t8 argmax").split()
+
+
+def times(out, *names):
+    """Where the time of a replayed step goes, from the clock stamps of a build with BC_INK_TIMES=1. Mean microseconds per
+    kernel in layers with all keys and with a window, and the time without any kernel before it."""
+    for name in names:
+        t = np.fromfile(f"{out}/times_{name}.times", np.uint64).reshape(64, 48, 2)
+        t[:, :, 0] = np.where(t[:, :, 1] > 0, ~t[:, :, 0], 0)
+        ran = sorted((int(t[k, v, 0]), int(t[k, v, 1]), k, v) for k in range(64) for v in range(48) if t[k, v, 1])
+        total, end = ran[-1][1] - ran[0][0], ran[0][0]
+        rows = {}
+        for a, b, k, v in ran:
+            side = KERNELS[k].startswith("fetch")
+            rows.setdefault(k, []).append((b - a, 0 if side else a - end, layer_of(v) % 6 == 5))
+            if not side:
+                end = max(end, b)
+        print(f"{name}: {total / 1e3:.0f} us from the first start to the last end, {len(ran)} kernels")
+        print(f"  {'kernel':13s}   n    full  window    gap   total")
+        used = [np.unique(np.fromfile(f"{out}/times_{name}/{v}.ids", np.uint32)).size for v in range(48)] if os.path.exists(f"{out}/times_{name}/47.ids") else [0]
+        print(f"  experts per visit: mean {np.mean(used):.1f}, most {max(used)}")
+        for k in sorted(rows):
+            x = rows[k]
+            mean = lambda full: (lambda y: f"{sum(y) / len(y) / 1e3:7.2f}" if y else "      -")([d for d, _, f in x if f == full])
+            print(f"  {KERNELS[k]:13s} {len(x):3d} {mean(True)} {mean(False)} {sum(g for _, g, _ in x) / len(x) / 1e3:6.2f} {sum(d for d, _, _ in x) / 1e3:7.0f}")
+
+
 if __name__ == "__main__":
-    {"jobs": jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay}[sys.argv[1]](*sys.argv[2:])
+    {"jobs": jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay, "times": times}[sys.argv[1]](*sys.argv[2:])

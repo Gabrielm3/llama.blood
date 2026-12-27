@@ -2,7 +2,8 @@
 // input of the next sublayer. In passes 2 and 3 a layer also gets a message, a mix of the last two blocks of the
 // pass before, which a controller blends into its input.
 //
-// Every kernel here handles one row per block. A thread holds 8 channels.
+// Every kernel here handles one row per block. A thread holds 8 channels. A kernel first loads all that it needs, in one
+// or two batches, because a step with one row spends its time waiting for memory.
 #include "ink.cuh"
 
 namespace ik {
@@ -14,8 +15,7 @@ static __device__ __forceinline__ float rms_inv(float sum_sq) { return rsqrt_a(a
 // out[q] is the sum of x[i] over the sources i < n, each divided by its RMS and weighted by a softmax over
 // (query q * x[i]) / RMS. sh is shared, (N + N * Q) * 9 floats.
 template <uint32_t N, uint32_t Q>
-static __device__ __forceinline__ void depth_mix(const float (*x)[8], uint32_t n, uint32_t nq, const float *query, float (*out)[8], float *sh) {
-    const uint32_t col = 8 * threadIdx.x;
+static __device__ __forceinline__ void depth_mix(const float (*x)[8], uint32_t n, const float (*query)[8], float (*out)[8], float *sh) {
     float v[N + N * Q];
 #pragma unroll
     for (uint32_t i = 0; i < N; i++) {
@@ -24,17 +24,14 @@ static __device__ __forceinline__ void depth_mix(const float (*x)[8], uint32_t n
         for (uint32_t k = 0; k < 8; k++) v[i] = fmaf(x[i][k], x[i][k], v[i]);
     }
 #pragma unroll
-    for (uint32_t q = 0; q < Q; q++) {
-        float y[8] = {};
-        if (q < nq) load8(query + q * D + col, y);
+    for (uint32_t q = 0; q < Q; q++)
 #pragma unroll
         for (uint32_t i = 0; i < N; i++) {
             float t = 0;
 #pragma unroll
-            for (uint32_t k = 0; k < 8; k++) t = fmaf(mul(y[k], QUERY_SCALE), x[i][k], t);
+            for (uint32_t k = 0; k < 8; k++) t = fmaf(mul(query[q][k], QUERY_SCALE), x[i][k], t);
             v[N + q * N + i] = t;
         }
-    }
     block_sum<N + N * Q>(v, sh);
     float inv[N];
 #pragma unroll
@@ -64,8 +61,8 @@ static __device__ __forceinline__ void depth_mix(const float (*x)[8], uint32_t n
     }
 }
 
-// y[q] /= RMS(y[q]), then times row q of weight. Without a weight it stops at the RMS.
-template <uint32_t Q> static __device__ __forceinline__ void rms_norm(float (*y)[8], uint32_t nq, const bf16 *weight, float *sh) {
+// y[q] /= RMS(y[q]), then times weight[q].
+template <uint32_t Q> static __device__ __forceinline__ void rms_norm(float (*y)[8], const float (*weight)[8], float *sh) {
     float v[Q];
 #pragma unroll
     for (uint32_t q = 0; q < Q; q++) {
@@ -76,42 +73,43 @@ template <uint32_t Q> static __device__ __forceinline__ void rms_norm(float (*y)
     block_sum<Q>(v, sh);
 #pragma unroll
     for (uint32_t q = 0; q < Q; q++) {
-        if (q >= nq) break;
         const float inv = rms_inv(v[q]);
-        float wt[8];
-        if (weight) load8(weight + q * D + 8 * threadIdx.x, wt);
 #pragma unroll
         for (uint32_t k = 0; k < 8; k++) {
             y[q][k] = mul(y[q][k], inv);
-            if (weight) y[q][k] = mul(y[q][k], wt[k]);
+            if (weight) y[q][k] = mul(y[q][k], weight[q][k]);
         }
     }
 }
 
-// The convolution over this position and the 3 before it, plus the input itself, times 5^-0.5. It adds the
-// input to the history. cur is row `row` of `rows_x`, which holds the inputs of all rows of this step.
-static __device__ __forceinline__ void short_conv(const InkEntry *tab, uint8_t *a, uint32_t visit, const InkRow *rows, uint32_t row, uint32_t stream,
-                                                  const bf16 *taps, const float *cur, const bf16 *rows_x, float *out) {
-    const uint32_t col = 8 * threadIdx.x;
-    const InkRow &r = rows[row];
-    float tap[4][8], t[8] = {};
+// The convolution over this position (x[0]) and the 3 before it, plus the input itself, times 5^-0.5.
+// tap[k] has the taps of channels 2k and 2k + 1, oldest first.
+static __device__ __forceinline__ void short_conv(const float (*x)[8], const packed8 *taps, float *out) {
+    float tap[4][8];
 #pragma unroll
-    for (uint32_t k = 0; k < 4; k++) load8(taps + 4 * col + 8 * k, tap[k]); // [channel][tap]: 2 channels per 8 values
+    for (uint32_t k = 0; k < 4; k++) unpack8(taps[k], tap[k]);
 #pragma unroll
-    for (uint32_t k = 0; k < 4; k++) {
-        const uint32_t lag = 3 - k;
-        float x[8] = {};
-        if (lag == 0)
+    for (uint32_t i = 0; i < 8; i++) {
+        float t = 0;
 #pragma unroll
-            for (uint32_t i = 0; i < 8; i++) x[i] = cur[i];
-        else if (rows_x && r.depth >= lag) load8(rows_x + (uint64_t)(row - lag) * D + col, x);
-        else if (r.pos >= lag) load8(conv_at(tab, a, visit, r, r.pos - lag) + stream + col, x);
-#pragma unroll
-        for (uint32_t i = 0; i < 8; i++) t[i] = fmaf(x[i], tap[i / 2][i % 2 * 4 + k], t[i]);
+        for (uint32_t k = 0; k < 4; k++) t = fmaf(x[3 - k][i], tap[i / 2][i % 2 * 4 + k], t);
+        out[i] = round_bf(mul(add(t, x[0][i]), 0.4472135954999579f));
     }
-    store8(conv_at(tab, a, visit, r, r.pos) + stream + col, cur);
+}
+// Loads the 3 positions before row r: from the rows of this step, or from the history. Positions before 0 count as 0.
+static __device__ __forceinline__ void conv_history(const InkGeo &geo, uint8_t *a, uint32_t visit, const InkRow &r, uint32_t stream, const bf16 *rows_x, packed8 *old) {
+    const uint32_t col = 8 * threadIdx.x;
 #pragma unroll
-    for (uint32_t i = 0; i < 8; i++) out[i] = round_bf(mul(add(t[i], cur[i]), 0.4472135954999579f));
+    for (uint32_t lag = 1; lag < 4; lag++)
+        old[lag] = pack8((r.depth >= lag ? rows_x + (uint64_t)(blockIdx.x - lag) * D : conv_at(geo, a, visit, r, r.pos - lag) + stream) + col);
+}
+static __device__ __forceinline__ void unpack_history(const InkRow &r, const packed8 *old, float (*x)[8]) {
+#pragma unroll
+    for (uint32_t lag = 1; lag < 4; lag++) {
+        unpack8(old[lag], x[lag]);
+#pragma unroll
+        for (uint32_t i = 0; i < 8; i++) x[lag][i] = r.pos >= lag ? x[lag][i] : 0.0f;
+    }
 }
 
 static __device__ __forceinline__ bf16 *stack_at(uint8_t *a, uint32_t block, uint32_t pass, uint32_t row) {
@@ -121,144 +119,214 @@ template <class T> static __device__ __forceinline__ T *stream_at(uint8_t *a, ui
     return (T *)(a + base + stream * up256((uint64_t)RC * width * sizeof(T))) + (uint64_t)row * width;
 }
 
-// The messages of streams stream0 to stream0 + nq - 1 for visit v, and the normalized pairs that go into the
+// The messages of streams stream0 to stream0 + Q - 1 for a looped visit, and the normalized pairs that go into the
 // controllers. dest[q] is the input that message q blends into. A layer with one input uses dest[0] for all.
-template <uint32_t Q>
-static __device__ __forceinline__ void messages(const uint8_t *w, uint8_t *a, const Visit &v, uint32_t row, uint32_t stream0, float (*dest)[8], uint32_t n_dest, float *sh) {
-    const uint32_t col = 8 * threadIdx.x;
-    float bank[2][8], msg[Q][8];
-    load8(stack_at(a, 2, v.pass - 1, row) + col, bank[0]);
-    load8(stack_at(a, 3, v.pass - 1, row) + col, bank[1]);
-    depth_mix<2, Q>(bank, 2, Q, (const float *)(w + w_layer(v.layer) + L_MSG_QUERY) + stream0 * D, msg, sh);
+template <uint32_t Q> struct Messages {
+    packed8 raw[2];
+    float query[Q][8];
+    __device__ __forceinline__ void load(const uint8_t *w, uint8_t *a, const Visit &v, uint32_t row, uint32_t stream0) {
+        const uint32_t col = 8 * threadIdx.x;
+        raw[0] = pack8(stack_at(a, 2, v.pass - 1, row) + col);
+        raw[1] = pack8(stack_at(a, 3, v.pass - 1, row) + col);
 #pragma unroll
-    for (uint32_t q = 0; q < Q; q++) {
-        store8(stream_at<float>(a, A_MSG, stream0 + q, row, D) + col, msg[q]);
-        if (q < n_dest) store8(stream_at<float>(a, A_DEST, stream0 + q, row, D) + col, dest[q]);
+        for (uint32_t q = 0; q < Q; q++) load8((const float *)(w + w_layer(v.layer) + L_MSG_QUERY) + (stream0 + q) * D + col, query[q]);
     }
-    rms_norm<Q>(dest, n_dest, nullptr, sh);
-    rms_norm<Q>(msg, Q, nullptr, sh);
+    __device__ __forceinline__ void run(uint8_t *a, uint32_t row, uint32_t stream0, float (*dest)[8], uint32_t n_dest, float *sh) {
+        const uint32_t col = 8 * threadIdx.x;
+        float msg[Q][8], bank[2][8];
+        unpack8(raw[0], bank[0]); unpack8(raw[1], bank[1]);
+        depth_mix<2, Q>(bank, 2, query, msg, sh);
 #pragma unroll
-    for (uint32_t q = 0; q < Q; q++) {
-        bf16 *pair = stream_at<bf16>(a, A_PAIR, stream0 + q, row, 2 * D);
-        store8(pair + col, dest[q < n_dest ? q : 0]);
-        store8(pair + D + col, msg[q]);
+        for (uint32_t q = 0; q < Q; q++) {
+            store8(stream_at<float>(a, A_MSG, stream0 + q, row, D) + col, msg[q]);
+            if (q < n_dest) store8(stream_at<float>(a, A_DEST, stream0 + q, row, D) + col, dest[q]);
+        }
+        rms_norm<Q>(dest, nullptr, sh);
+        rms_norm<Q>(msg, nullptr, sh);
+#pragma unroll
+        for (uint32_t q = 0; q < Q; q++) {
+            bf16 *pair = stream_at<bf16>(a, A_PAIR, stream0 + q, row, 2 * D);
+#pragma unroll
+            for (uint32_t k = 0; k < 8; k++) dest[q][k] = q < n_dest ? dest[q][k] : dest[0][k];
+            store8(pair + col, dest[q]);
+            store8(pair + D + col, msg[q]);
+        }
     }
+};
+
+// Loads the blocks of a row that visit v can see. Past the running block it repeats that one, which no result uses.
+static __device__ __forceinline__ void load_stack(uint8_t *a, const Visit &v, uint32_t row, packed8 *x) {
+#pragma unroll
+    for (uint32_t i = 0; i < 5; i++) x[i] = pack8(stack_at(a, min(i, v.blocks), v.pass, row) + 8 * threadIdx.x);
 }
 
 } // namespace ik
 
 // Token to normalized embedding, and the input of layer 0. grid (rows); block 288
-extern "C" __global__ void ik_embed(IK_ARGS) {
+extern "C" __global__ __launch_bounds__(288) void ik_embed(IK_ARGS) {
     using namespace ik;
+    const Timed timed(s, c);
     __shared__ float sh[ROW_WARPS];
     const uint32_t row = blockIdx.x, col = 8 * threadIdx.x;
     if (row >= ((const InkStep *)s)->n_rows) return;
-    float x[1][8];
+    float x[1][8], norm[2][1][8];
     load8((const bf16 *)(w + W_EMBED) + (uint64_t)rows_of(s)[row].token * D + col, x[0]);
-    rms_norm<1>(x, 1, (const bf16 *)(w + W_EMBED_NORM), sh);
+    load8((const bf16 *)(w + W_EMBED_NORM) + col, norm[0][0]);
+    load8((const bf16 *)(w + w_layer(0) + L_ATTN_NORM) + col, norm[1][0]);
+    rms_norm<1>(x, norm[0], sh);
 #pragma unroll
     for (uint32_t k = 0; k < 8; k++) x[0][k] = round_bf(x[0][k]);
     store8(stack_at(a, 0, 0, row) + col, x[0]);
-    rms_norm<1>(x, 1, (const bf16 *)(w + w_layer(0) + L_ATTN_NORM), sh);
+    rms_norm<1>(x, norm[1], sh);
     store8(stream_at<bf16>(a, A_XIN, 0, row, D) + col, x[0]);
 }
 
 // After attention: its convolution, then the MLP input. grid (rows); block 288
-extern "C" __global__ void ik_mid(IK_ARGS) {
+extern "C" __global__ __launch_bounds__(288) void ik_mid(IK_ARGS) {
     using namespace ik;
+    const Timed timed(s, c);
     __shared__ float sh[10 * ROW_WARPS];
     const Visit v(c.chunk & 0xFFFFu);
     const uint32_t row = blockIdx.x, col = 8 * threadIdx.x;
-    if (row >= ((const InkStep *)s)->n_rows) return;
     const uint8_t *L = w + w_layer(v.layer);
     const bf16 *wo = (const bf16 *)(a + A_WO);
-    float cur[8], out[8], x[5][8] = {}, y[1][8];
-    load8(wo + (uint64_t)row * D + col, cur);
-    short_conv(tab, a, v.v, rows_of(s), row, STREAM_ATTN, (const bf16 *)(L + L_ATTN_CONV), cur, wo, out);
+    const uint32_t n_rows = ((const InkStep *)s)->n_rows;
+    const InkRow r = rows_of(s)[row];
+    float cur[4][8], out[8], x[5][8], query[1][8], y[1][8], norm[1][8];
+    packed8 tap[4], old[4], stack[5];
+    Messages<1> msg;
+    load8(wo + (uint64_t)row * D + col, cur[0]);
+#pragma unroll
+    for (uint32_t k = 0; k < 4; k++) tap[k] = pack8((const bf16 *)(L + L_ATTN_CONV) + 4 * col + 8 * k);
+    load_stack(a, v, row, stack);
+    load8((const float *)(L + L_MLP_QUERY) + col, query[0]);
+    if (v.looped) msg.load(w, a, v, row, 3);
+    else load8((const bf16 *)(L + L_MLP_NORM) + col, norm[0]);
+    loads_first();
+    if (row >= n_rows) return;
+    conv_history(geo, a, v.v, r, STREAM_ATTN, wo, old);
+    loads_first();
+    unpack_history(r, old, cur);
+    short_conv(cur, tap, out);
+    if (r.flags & KEEP) store8(conv_at(geo, a, v.v, r, r.pos) + STREAM_ATTN + col, cur[0]);
     store8((bf16 *)(a + A_AOUT) + (uint64_t)row * D + col, out);
     const uint32_t n = v.blocks + v.first; // finished blocks. The last source is the running block with out added.
 #pragma unroll
     for (uint32_t i = 0; i < 5; i++) {
-        if (i <= v.blocks) load8(stack_at(a, i, v.pass, row) + col, x[i]);
+        unpack8(stack[i], x[i]);
         if (i == n)
 #pragma unroll
             for (uint32_t k = 0; k < 8; k++) x[i][k] = v.first ? out[k] : add(x[i][k], out[k]);
     }
-    depth_mix<5, 1>(x, n + 1, 1, (const float *)(L + L_MLP_QUERY), y, sh);
+    depth_mix<5, 1>(x, n + 1, query, y, sh);
     if (v.looped) {
-        messages<1>(w, a, v, row, 3, y, 1, sh);
+        msg.run(a, row, 3, y, 1, sh);
     } else {
-        rms_norm<1>(y, 1, (const bf16 *)(L + L_MLP_NORM), sh);
+        rms_norm<1>(y, norm, sh);
         store8((bf16 *)(a + A_MIN) + (uint64_t)row * D + col, y[0]);
     }
 }
 
-// After the experts: their sum, its convolution, the residual update, and the inputs of the next visit or the
-// final hidden state. grid (rows); block 288
-extern "C" __global__ void ik_post(IK_ARGS) {
+namespace ik {
+// The sum of a row's 8 expert outputs.
+static __device__ __forceinline__ void load_experts(const uint8_t *a, uint32_t row, packed8 *o) {
+#pragma unroll
+    for (uint32_t i = 0; i < TOPK; i++) o[i] = pack8((const bf16 *)(a + A_O2) + ((uint64_t)row * TOPK + i) * D + 8 * threadIdx.x);
+}
+static __device__ __forceinline__ void add_experts(const packed8 *o, float *sum) {
+#pragma unroll
+    for (uint32_t k = 0; k < 8; k++) sum[k] = 0;
+#pragma unroll
+    for (uint32_t i = 0; i < TOPK; i++) {
+        float x[8];
+        unpack8(o[i], x);
+#pragma unroll
+        for (uint32_t k = 0; k < 8; k++) sum[k] = add(sum[k], x[k]);
+    }
+#pragma unroll
+    for (uint32_t k = 0; k < 8; k++) sum[k] = round_bf(sum[k]);
+}
+} // namespace ik
+
+// The sums of the experts, for steps in which ik_post needs those of the rows before. grid (rows); block 288
+extern "C" __global__ __launch_bounds__(288) void ik_sum(IK_ARGS) {
     using namespace ik;
+    const Timed timed(s, c);
+    const uint32_t row = blockIdx.x;
+    if (row >= ((const InkStep *)s)->n_rows) return;
+    packed8 o[TOPK];
+    float sum[8];
+    load_experts(a, row, o);
+    loads_first();
+    add_experts(o, sum);
+    store8((bf16 *)(a + A_MOUT) + (uint64_t)row * D + 8 * threadIdx.x, sum);
+}
+
+// After the experts: their sum, its convolution, the residual update, and the inputs of the next visit or the
+// final hidden state. chunk >> 16 is 1 when ik_sum ran. grid (rows); block 288
+extern "C" __global__ __launch_bounds__(288) void ik_post(IK_ARGS) {
+    using namespace ik;
+    const Timed timed(s, c);
     __shared__ float sh[20 * ROW_WARPS];
     const Visit v(c.chunk & 0xFFFFu), nv(v.v + 1);
     const uint32_t row = blockIdx.x, col = 8 * threadIdx.x;
-    const bool last = v.v == 47;
-    if (row >= ((const InkStep *)s)->n_rows) return;
+    const bool last = v.v == 47, summed = c.chunk >> 16, again = nv.looped && nv.layer == 6; // again: a new pass starts
+    const uint32_t nq = !last && nv.full ? 3 : 1;
     const uint8_t *L = w + w_layer(v.layer), *N = w + w_layer(last ? 0 : nv.layer);
-    // The convolution needs the summed outputs of up to 3 rows before this one.
-    const InkRow *rows = rows_of(s);
-    const bf16 *o2 = (const bf16 *)(a + A_O2);
-    float hist[4][8];
+    const bf16 *sums = (const bf16 *)(a + A_MOUT);
+    const uint32_t n_rows = ((const InkStep *)s)->n_rows;
+    const InkRow r = rows_of(s)[row];
+    float cur[4][8], out[8], x[5][8], ao[8], query[3][8] = {}, y[3][8] = {}, weight[3][8];
+    packed8 o[TOPK], tap[4], old[4], stack[5], norm[3] = {}, raw_ao;
+    Messages<3> msg;
+    if (summed) load8(sums + (uint64_t)row * D + col, cur[0]);
+    else load_experts(a, row, o);
 #pragma unroll
-    for (uint32_t lag = 0; lag < 4; lag++) {
+    for (uint32_t k = 0; k < 4; k++) tap[k] = pack8((const bf16 *)(L + L_MLP_CONV) + 4 * col + 8 * k);
+    raw_ao = pack8((const bf16 *)(a + A_AOUT) + (uint64_t)row * D + col);
+    load_stack(a, v, row, stack);
+    loads_first();
+    if (row >= n_rows) return;
+    if (!summed) add_experts(o, cur[0]);
+    conv_history(geo, a, v.v, r, STREAM_MLP, sums, old);
+    if (again) load8((const float *)(a + A_PDEST) + (uint64_t)row * D + col, y[0]);
 #pragma unroll
-        for (uint32_t k = 0; k < 8; k++) hist[lag][k] = 0;
-        if (lag <= rows[row].depth) {
-            float o[8][8];
+    for (uint32_t q = 0; q < 3; q++)
+        if (q < nq && !again) load8((const float *)(last ? w + W_OUT_QUERY : N + L_ATTN_QUERY) + q * D + col, query[q]);
+    if (nv.looped) msg.load(w, a, nv, row, 0);
 #pragma unroll
-            for (uint32_t i = 0; i < 8; i++) load8(o2 + ((uint64_t)(row - lag) * 8 + i) * D + col, o[i]);
-#pragma unroll
-            for (uint32_t i = 0; i < 8; i++)
-#pragma unroll
-                for (uint32_t k = 0; k < 8; k++) hist[lag][k] = add(hist[lag][k], o[i][k]);
-#pragma unroll
-            for (uint32_t k = 0; k < 8; k++) hist[lag][k] = round_bf(hist[lag][k]);
-        } else if (rows[row].pos >= lag) {
-            load8(conv_at(tab, a, v.v, rows[row], rows[row].pos - lag) + STREAM_MLP + col, hist[lag]);
-        }
-    }
-    float tap[4][8], out[8] = {}, x[5][8] = {}, y[3][8] = {};
-#pragma unroll
-    for (uint32_t k = 0; k < 4; k++) load8((const bf16 *)(L + L_MLP_CONV) + 4 * col + 8 * k, tap[k]);
-#pragma unroll
-    for (uint32_t k = 0; k < 4; k++)
-#pragma unroll
-        for (uint32_t i = 0; i < 8; i++) out[i] = fmaf(hist[3 - k][i], tap[i / 2][i % 2 * 4 + k], out[i]);
-    store8(conv_at(tab, a, v.v, rows[row], rows[row].pos) + STREAM_MLP + col, hist[0]);
-#pragma unroll
-    for (uint32_t i = 0; i < 8; i++) out[i] = round_bf(mul(add(out[i], hist[0][i]), 0.4472135954999579f));
+    for (uint32_t q = 0; q < 3; q++)
+        if (q < nq && !nv.looped) norm[q] = pack8((const bf16 *)(last ? w + W_NORM : N + L_ATTN_NORM) + q * D + col);
+    loads_first();
+    unpack_history(r, old, cur);
+    short_conv(cur, tap, out);
+    if (r.flags & KEEP) store8(conv_at(geo, a, v.v, r, r.pos) + STREAM_MLP + col, cur[0]);
 
     const uint32_t n = v.blocks + v.first;
-    float ao[8];
-    load8((const bf16 *)(a + A_AOUT) + (uint64_t)row * D + col, ao);
-#pragma unroll
-    for (uint32_t i = 0; i < 5; i++) {
-        if (i <= v.blocks) load8(stack_at(a, i, v.pass, row) + col, x[i]);
-        if (i == n)
-#pragma unroll
-            for (uint32_t k = 0; k < 8; k++) x[i][k] = round_bf(add(v.first ? ao[k] : add(x[i][k], ao[k]), out[k]));
-    }
     float run[8];
+    unpack8(raw_ao, ao);
 #pragma unroll
-    for (uint32_t k = 0; k < 8; k++) run[k] = n == 1 ? x[1][k] : n == 2 ? x[2][k] : n == 3 ? x[3][k] : x[4][k];
+    for (uint32_t i = 0; i < 5; i++) unpack8(stack[i], x[i]);
+#pragma unroll
+    for (uint32_t k = 0; k < 8; k++) {
+        const float old = v.first ? ao[k] : add(n == 1 ? x[1][k] : n == 2 ? x[2][k] : n == 3 ? x[3][k] : x[4][k], ao[k]);
+        run[k] = round_bf(add(old, out[k]));
+    }
     store8(stack_at(a, n, v.pass, row) + col, run);
+#pragma unroll
+    for (uint32_t i = 0; i < 5; i++)
+#pragma unroll
+        for (uint32_t k = 0; k < 8; k++) x[i][k] = i == n ? run[k] : x[i][k];
 
-    const uint32_t nq = !last && nv.full ? 3 : 1;
-    if (nv.looped && nv.layer == 6) load8((const float *)(a + A_PDEST) + (uint64_t)row * D + col, y[0]); // a new pass
-    else depth_mix<5, 3>(x, n + 1, nq, (const float *)(last ? w + W_OUT_QUERY : N + L_ATTN_QUERY), y, sh);
+    if (again) msg.raw[1] = pack8(run); // the last block of the pass before, which this launch has just finished
+    else depth_mix<5, 3>(x, n + 1, query, y, sh);
     if (nv.v == 6) store8((float *)(a + A_PDEST) + (uint64_t)row * D + col, y[0]);
     if (nv.looped) {
-        messages<3>(w, a, nv, row, 0, y, nq, sh);
+        msg.run(a, row, 0, y, nq, sh);
     } else {
-        rms_norm<3>(y, nq, (const bf16 *)(last ? w + W_NORM : N + L_ATTN_NORM), sh);
+#pragma unroll
+        for (uint32_t q = 0; q < 3; q++) unpack8(norm[q], weight[q]);
+        rms_norm<3>(y, weight, sh);
 #pragma unroll
         for (uint32_t q = 0; q < 3; q++)
             if (q < nq) store8(stream_at<bf16>(a, A_XIN, q, row, D) + col, y[q]);
@@ -267,23 +335,27 @@ extern "C" __global__ void ik_post(IK_ARGS) {
 
 // (1 - tanh(forget)) * input + tanh(gain) * message, normalized: the inputs of a looped visit.
 // chunk >> 16 is 0 for the streams q, k, and v, and 1 for the MLP. grid (rows, streams); block 288
-extern "C" __global__ void ik_ctrl_blend(IK_ARGS) {
+extern "C" __global__ __launch_bounds__(288) void ik_ctrl_blend(IK_ARGS) {
     using namespace ik;
+    const Timed timed(s, c);
     __shared__ float sh[ROW_WARPS];
     const Visit v(c.chunk & 0xFFFFu);
     const uint32_t row = blockIdx.x, col = 8 * threadIdx.x;
     const bool mlp = c.chunk >> 16;
     const uint32_t stream = mlp ? 3 : blockIdx.y, own = mlp || v.full ? stream : 0; // which input and norm
-    if (row >= ((const InkStep *)s)->n_rows) return;
     const uint8_t *L = w + w_layer(v.layer);
-    float gain[8], forget[8], dest[8], msg[8], y[1][8];
+    float gain[8], forget[8], dest[8], msg[8], y[1][8], norm[1][8];
     const float *gf = stream_at<float>(a, A_GF, stream, row, 2 * D);
+    const uint32_t n_rows = ((const InkStep *)s)->n_rows;
     load8(gf + col, gain);
     load8(gf + D + col, forget);
     load8(stream_at<float>(a, A_DEST, own, row, D) + col, dest);
     load8(stream_at<float>(a, A_MSG, stream, row, D) + col, msg);
+    load8((const bf16 *)(mlp ? L + L_MLP_NORM : L + L_ATTN_NORM + own * D * 2) + col, norm[0]);
+    loads_first();
+    if (row >= n_rows) return;
 #pragma unroll
     for (uint32_t k = 0; k < 8; k++) y[0][k] = add(mul(add(1.0f, -tanhf(forget[k])), dest[k]), mul(tanhf(gain[k]), msg[k]));
-    rms_norm<1>(y, 1, (const bf16 *)(mlp ? L + L_MLP_NORM : L + L_ATTN_NORM + own * D * 2), sh);
+    rms_norm<1>(y, norm, sh);
     store8(mlp ? (bf16 *)(a + A_MIN) + (uint64_t)row * D + col : stream_at<bf16>(a, A_XIN, stream, row, D) + col, y[0]);
 }

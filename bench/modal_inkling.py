@@ -3,7 +3,8 @@
   modal run bench/modal_inkling.py::warm        build the images, no GPU
   modal run bench/modal_inkling.py::fetch       the GGUF for the llama-server baseline, no GPU
   modal run bench/modal_inkling.py::inventory   sizes and hashes of the cached model files, no GPU
-  modal run bench/modal_inkling.py::build       our binary with the Inkling kernels, the seal check, and the job lists, no GPU
+  modal run bench/modal_inkling.py::build       our binary with the Inkling kernels, the seal check, and the job lists, no GPU.
+                                                With --times, the binary for the stage times, whose kernels record when they run
   modal run bench/modal_inkling.py::sh --cmd CMD  any command on the source tree, no GPU
   modal run bench/modal_inkling.py::reference --stages probe,oracle,baseline     the vLLM image, on the GPU
   modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,replay,text,llama,vram     our build and llama.cpp, on the GPU
@@ -14,6 +15,8 @@
 GPU rules: one container, one job at a time, a timeout of 10 minutes, and every compile on a CPU. Each GPU
 job prints its seconds. Add them to GPU_BUDGET_LOG.md.
 """
+import json
+import re
 import subprocess
 import time
 
@@ -32,7 +35,7 @@ GGUF_URL = "https://huggingface.co/unsloth/Inkling-2-Mini-GGUF/resolve/main/Main
 GPU = "RTX-PRO-6000"
 USD_PER_S = 0.00103
 MODEL = "/vol/models/Inkling-2-Mini"
-LIMIT = {"smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
+LIMIT = {"times": 100, "smoke": 75, "parity": 150, "speed": 180, "shared": 120}  # seconds per stage
 # llama.cpp on the same card: one stream and 4, 8, and 16 streams that share a prefix.
 LLAMA_BENCH = (f"cp /results/gguf/{GGUF} /tmp/m.gguf && nvidia-smi --query-gpu=memory.used --format=csv,noheader"
                " && /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 4096 -ntg 128 -npl 1,1,4,8,16 -pps -kvu --output-format jsonl | tee /results/ours/llama_4k.jsonl"
@@ -124,12 +127,34 @@ def build_probe():
 
 
 @app.function(image=dev, timeout=600, cpu=8, volumes=VOLUMES)
-def kernels(sass: str = ""):
+def build_l2():
+    run("cd /src && nvcc -O3 -std=c++17 -gencode arch=compute_120a,code=sm_120a tests/ink_probe_l2.cu -o /results/bin/ink_probe_l2")
+    results.commit()
+
+
+@app.function(image=dev, gpu=GPU, cpu=4, memory=16384, timeout=120, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def l2():
+    """How well the L2 cache can hold weights that a kernel fetches ahead."""
+    t = time.monotonic()
+    run("cp /results/bin/ink_probe_l2 /tmp/p && chmod +x /tmp/p && timeout 60 /tmp/p | tee /results/probe_l2.json")
+    results.commit()
+    print(f"GPU seconds: {time.monotonic() - t:.0f}", flush=True)
+
+
+@app.function(image=dev, timeout=600, cpu=8, volumes=VOLUMES)
+def kernels(sass: str = "", times: bool = False):
     """Compiles the Inkling kernels and prints the registers, shared memory, and spills of each, or the machine code of one."""
-    run("cd /src/src/kernels/cuda && for f in inkling/*.cu; do echo \"#include \\\"$f\\\"\"; done > /tmp/k.cu && nvcc -t4 -O3 -std=c++17 -Werror all-warnings"
-        " -I. -gencode arch=compute_120a,code=sm_120a -cubin -Xptxas -v -o /tmp/k.cubin /tmp/k.cu 2>&1 | grep -E 'error|warning|Compiling|Used|spill' && cp /tmp/k.cubin /results/bin/")
+    run("cd /src/src/kernels/cuda && mkdir -p /results/bin && for f in attn dense moe state load; do (nvcc -O3 -std=c++17 -Werror all-warnings -I. -gencode arch=compute_120a,code=sm_120a"
+        f" {'-DIK_TIMES' if times else ''}"
+        " -cubin -Xptxas -v -o /tmp/$f.cubin inkling/$f.cu > /tmp/$f.log 2>&1; echo $? > /tmp/$f.exit) & done; wait; cat /tmp/*.log | grep -E 'error|warning|Compiling|Used|spill'; cat /tmp/*.exit | sort -u | grep -qx 0 && [ $(sort -u /tmp/*.exit | wc -l) = 1 ]")
+    # Each quarter of an SM has 512 registers per lane of a warp, and a warp gets them in groups of 8.
+    blocks = dict(re.findall(r'\{"(ik_\w+)", (\d+)\}', open("/src/src/cuda_bridge.c").read()))
+    log = subprocess.run("cat /tmp/*.log", shell=True, capture_output=True, text=True).stdout
+    for name, regs in re.findall(r"entry function '(ik_\w+)'.*?Used (\d+) registers", log, re.S):
+        if int(blocks[name]) > 4 * 32 * (512 // ((int(regs) + 7) // 8 * 8)):
+            raise RuntimeError(f"{name}: {regs} registers for {blocks[name]} threads do not fit in an SM")
     if sass:
-        run(f"cuobjdump -sass -fun {sass} /tmp/k.cubin | grep -E '^ +/\\*[0-9a-f]+\\*/' | sed -E 's/^ +//; s,/\\* 0x.*,,'")
+        run(f"for f in /tmp/*.cubin; do cuobjdump -sass -fun {sass} $f 2>/dev/null; done | grep -E '^ +/\\*[0-9a-f]+\\*/' | sed -E 's/^ +//; s,/\\* 0x.*,,'")
 
 
 @app.function(image=dev, timeout=600, cpu=16, volumes=VOLUMES)
@@ -138,10 +163,10 @@ def sh(cmd: str):
 
 
 @app.function(image=dev, timeout=900, cpu=16, memory=32768, volumes=VOLUMES)
-def build():
-    run("cd /src && blood pkg fetch && BC_INK=1 BC_ARCHS=120a bash tools/build_cuda.sh && blood build bcpp.main --release -o blood_cpp"
-        " && ./blood_cpp --version && mkdir -p /results/bin /results/jobs && cp blood_cpp /results/bin/ && bash tests/check_seal.sh", 0, "seal ok")
-    run("python3 -I /src/tests/ink_check.py jobs /results/cases.json /results/jobs && sha256sum /results/bin/blood_cpp")
+def build(times: bool = False):
+    run(f"cd /src && blood pkg fetch && BC_INK=1 BC_INK_TIMES={'1' if times else ''} BC_ARCHS=120a bash tools/build_cuda.sh && blood build bcpp.main --release -o blood_cpp"
+        f" && ./blood_cpp --version && mkdir -p /results/bin /results/jobs && cp blood_cpp /results/bin/blood_cpp{'_times' if times else ''} && bash tests/check_seal.sh", 0, "seal ok")
+    run("python3 -I /src/tests/ink_check.py jobs /results/cases.json /results/jobs && sha256sum /results/bin/blood_cpp*")
     results.commit()
 
 
@@ -149,6 +174,9 @@ def build():
 def compare(script: str, modes: list[str]):
     open("/tmp/ink_check.py", "w").write(script)
     for m in modes:
+        if m.startswith("times:"):
+            run(f"python3 -I /tmp/ink_check.py times /results/ours {m[6:].replace(':', ' ')}")
+            continue
         args = {"trace": "/results/oracle /results/ours", "teacher": f"/results/oracle /results/ours {MODEL} /results/cases.json", "greedy": "/results/oracle /results/ours",
                 "sublayers": "/results/oracle /results/ours sublayers", "rest": "/results/oracle /results/ours rest", "inject": "/results/oracle /results/inject"}
         run(f"python3 -I /tmp/ink_check.py {'trace' if m in ('sublayers', 'rest') else m} {args.get(m, '/results/ours')}")
@@ -157,7 +185,8 @@ def compare(script: str, modes: list[str]):
 
 @app.local_entrypoint()
 def check(modes: str = "trace,teacher,greedy"):
-    compare.remote(open("tests/ink_check.py").read(), modes.split(","))
+    script = open("tests/ink_check.py").read()
+    list(compare.starmap([(script, [m]) for m in modes.split(",")]))
 
 
 @app.local_entrypoint()
@@ -207,9 +236,9 @@ def reference(stages: str = "probe,oracle"):
 def ours_gpu(stages: list[str]) -> float:
     t = time.monotonic()
     try:
-        run("cp /results/bin/blood_cpp /tmp/ && chmod +x /tmp/blood_cpp && mkdir -p /results/ours && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
+        run("cp /results/bin/blood_cpp /results/bin/blood_cpp_times /tmp/ && chmod +x /tmp/blood_cpp* && mkdir -p /results/ours && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
         for s in stages:
-            check = " --check" if s == "smoke" else ""
+            check = " --check" if s == "parity" else ""
             if s == "text":
                 run(f"timeout 60 /tmp/blood_cpp info {MODEL} --inkling && timeout 60 /tmp/blood_cpp generate {MODEL} --inkling --chat --effort low --prompt 'What is the capital of France? Answer in one sentence.' -n 120", 0, "Paris")
                 run("printf 'Paris is the capital of France. Tokyo is the capital of Japan. Lima is the capital of Peru.\\nThe capital of' > /tmp/p.txt"
@@ -224,8 +253,11 @@ def ours_gpu(stages: list[str]) -> float:
             elif s == "llama":
                 run(f"timeout 240 bash -c '{LLAMA_BENCH}'")
             else:
+                # Results of an earlier run must not pass for those of a run that failed.
+                for job in json.load(open(f"/results/jobs/{s}.json")):
+                    subprocess.run(f"rm -rf /results/ours/{job['name']} /results/ours/{job['name']}.*", shell=True, check=True)
                 # The time limit stops a kernel that hangs, before it costs 10 minutes of GPU time.
-                run(f"set -o pipefail; timeout {LIMIT.get(s, 60)} /tmp/blood_cpp jobs {MODEL} /results/jobs/{s}.json /results/ours --inkling{check} 2>&1 | tee /results/ours/{s}.jsonl"
+                run(f"set -o pipefail; timeout {LIMIT.get(s, 60)} /tmp/blood_cpp{'_times' if s == 'times' else ''} jobs {MODEL} /results/jobs/{s}.json /results/ours --inkling{check} 2>&1 | tee /results/ours/{s}.jsonl"
                     " | python3 -c 'import sys; [print(x[:420].rstrip(), flush=True) for x in sys.stdin]'")
     finally:
         spent = time.monotonic() - t

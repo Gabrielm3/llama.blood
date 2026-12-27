@@ -8,10 +8,16 @@ pub const INK_VISITS: u64 = 48
 pub const INK_VOCAB: u64 = 200058
 pub const INK_VOCAB_ROWS: u64 = 201024
 /// Rows the scratch holds, so the most tokens in one step.
-pub const INK_ROWS: u64 = 128
-/// Keys per attention partial, and partials per row.
+pub const INK_ROWS: u64 = 2048
+/// The most rows in one step that can have logits or that belong to more than one agent.
+pub const INK_FEW: u64 = 128
+/// Keys per attention partial.
 pub const INK_LEAF: u64 = 256
-pub const INK_LEAVES: u64 = 168
+/// The most positions of a prefix and a tail together.
+pub const INK_POSITIONS: u64 = 163_840
+/// Query heads, and the most jobs of a step.
+priv const HEADS: u64 = 24
+priv const JOBS: u64 = 640
 /// `InkRow.agent` of a token of the shared prefix.
 pub const INK_PREFIX: u32 = 16
 /// Layers from here on have MXFP8 experts.
@@ -115,8 +121,6 @@ pub fn InkScratch.new() -> InkScratch {
     let _proj = place(mut a, r * 8672 * 2)
     let _qc = place(mut a, r * 3072 * 2)
     let _rel = place(mut a, r * 24 * 1024 * 2)
-    let _pm = place(mut a, r * INK_LEAVES * 24 * 8)
-    let _pu = place(mut a, r * INK_LEAVES * 3072 * 4)
     let att = place(mut a, r * 3072 * 2)
     let wo = place(mut a, r * d * 2)
     let aout = place(mut a, r * d * 2)
@@ -128,12 +132,15 @@ pub fn InkScratch.new() -> InkScratch {
     let _rs2 = place(mut a, r * 8 * 4)
     let _xc = place(mut a, r * d)
     let _xs = place(mut a, r * 144)
-    let _jobs = place(mut a, 256 * 64)
+    let _jobs = place(mut a, JOBS * 160)
     let o13 = place(mut a, r * 8 * d * 2)
     let _ac = place(mut a, r * 8 * 1152)
     let _as = place(mut a, r * 8 * 72)
     let o2 = place(mut a, r * 8 * d * 2)
-    let logits = place(mut a, r * INK_VOCAB_ROWS * 4)
+    let _mout = place(mut a, r * d * 2)
+    let _best = place(mut a, INK_FEW * 64 * 16)
+    let _done = place(mut a, INK_FEW * 4)
+    let logits = place(mut a, INK_FEW * INK_VOCAB_ROWS * 4)
     InkScratch { xin, att, wo, aout, min, rlog, ids, gamma, o13, o2, logits, caches: a }
 }
 
@@ -144,43 +151,56 @@ pub fn ink_layout_words(w: InkWeights, s: InkScratch) -> Vec<u64> {
         w.proj, w.wo, w.gate, w.gate_bias, w.attn_norm, w.mlp_norm, w.q_scale, w.r_scale, w.rel, w.k_conv, w.v_conv,
         w.attn_conv, w.mlp_conv, w.attn_query, w.mlp_query, w.msg_query, w.ctrl_down, w.ctrl_up, w.amax13, w.den13, w.amax2,
         w.den2, w.w13, w.s13(false), w.w2(false), w.s2(false), w.s13(true), w.w2(true), w.s2(true),
-        s.xin, s.rlog, s.ids, s.logits, s.caches,
+        s.xin, s.rlog, s.ids, s.logits, s.caches, INK_OUTPUT_OFF,
     ]
 }
 
-/// One entry of the layout table that the kernels read: a cache of `agents` streams with `positions` each.
+/// The step buffer: a header of 64 bytes, the rows, 1,024 bytes for agents, and the output.
+pub const INK_OUTPUT_OFF: u64 = 64 + 32 * INK_ROWS + 1024
+
+/// A cache of `agents` streams with `positions` each.
 @derive(Copy)
 pub struct InkCache { pub off: u64, pub len: u64, pub agents: u64, pub positions: u64 }
 
-/// The six caches, in the order of the TAB_ constants: keys and values of the FULL visits (prefix, tails) and the SWA visits
-/// (prefix, tails), then the convolution history (prefix, tails).
+/// The six caches: keys and values of the FULL visits (prefix, tails) and the SWA visits (prefix, tails), then the convolution
+/// history (prefix, tails). After them come the attention partials of a step.
 @derive(Copy)
-pub struct InkCaches { pub all: [InkCache; 6], pub end: u64 }
+pub struct InkCaches { pub all: [InkCache; 6], pub parts: u64, pub leaves: u64, pub end: u64 }
 
-/// Lays the caches out from byte `at`. `run` is the most tokens of one agent in one step.
-pub fn InkCaches.new(at: u64, prefix_cap: u64, agents: u64, tail_cap: u64, run: u64) -> InkCaches {
-    let a = at
-    let ring: u64 = 64
-    while ring < tail_cap && ring < 2048 { ring *= 2 }
-    let conv_ring: u64 = if run > 8 { 256 } else { 16 }
-    let full_prefix = InkCache { off: 0, len: 8 * 4096 * prefix_cap, agents: 1, positions: prefix_cap }
-    let full_tail = InkCache { off: 0, len: 8 * 4096 * agents * tail_cap, agents, positions: tail_cap }
-    let swa_prefix = InkCache { off: 0, len: 40 * 4096 * 2048, agents: 1, positions: 2048 }
-    let swa_tail = InkCache { off: 0, len: 40 * 4096 * agents * ring, agents, positions: ring }
-    let conv_prefix = InkCache { off: 0, len: INK_VISITS * 256 * CONV_WIDTH * 2, agents: 1, positions: 256 }
-    let conv_tail = InkCache { off: 0, len: INK_VISITS * agents * conv_ring * CONV_WIDTH * 2, agents, positions: conv_ring }
-    let all = [full_prefix, full_tail, swa_prefix, swa_tail, conv_prefix, conv_tail]
-    for i in 0u64..6 { all[i].off = place(mut a, all[i].len) }
-    InkCaches { all, end: a }
+/// The smallest power of two from `n` up, but at least 64 and at most `most`.
+priv fn ring(n: u64, most: u64) -> u64 {
+    let r: u64 = 64
+    while r < n && r < most { r *= 2 }
+    r
 }
 
-/// The table as bytes: 48 per entry (offset, length, then 8 words).
-pub fn InkCaches.bytes(c: InkCaches) -> Vec<u8> {
-    let b = std.bytes.Bytes.new()
-    for e in c.all {
-        b.push_u64_le(e.off)
-        b.push_u64_le(e.len)
-        for x in [0u32, 0u32, e.agents.to_u32(), e.positions.to_u32(), 0u32, 0u32, 0u32, 0u32] { b.push_u32_le(x) }
+priv fn cache(visits: u64, agents: u64, positions: u64, bytes: u64) -> InkCache { InkCache { off: 0, len: visits * agents * positions * bytes, agents, positions } }
+
+/// Lays the caches out from byte `at`. An SWA ring holds the 1,024 keys that a row reads and the rows of a step.
+pub fn InkCaches.new(at: u64, prefix_cap: u64, agents: u64, tail_cap: u64) -> InkCaches {
+    let a = at
+    let near = ring(prefix_cap, 4096)
+    let own = ring(tail_cap, 2048)
+    let conv = CONV_WIDTH * 2
+    let all = [cache(8, 1, prefix_cap, 4096), cache(8, agents, tail_cap, 4096), cache(40, 1, near, 4096), cache(40, agents, own, 4096), cache(INK_VISITS, 1, 16, conv), cache(INK_VISITS, agents, 16, conv)]
+    for i in 0u64..6 { all[i].off = place(mut a, all[i].len) }
+    // An SWA row numbers its leaves modulo 8.
+    let leaves = std.num.max(8, (prefix_cap + tail_cap + INK_LEAF - 1) / INK_LEAF + 1)
+    let parts = place(mut a, INK_FEW * leaves * HEADS * 8)
+    let _sums = place(mut a, INK_FEW * leaves * HEADS * 512)
+    InkCaches { all, parts, leaves, end: a }
+}
+
+/// The kernel argument InkGeo.
+pub fn InkCaches.geo(c: InkCaches) -> [u32; 22] {
+    let o: [u32; 22] = [0; 22]
+    for i in 0u64..7 {
+        let x = if i < 6 { c.all[i].off } else { c.parts }
+        o[2 * i] = (x & 0xFFFFFFFF).to_u32()
+        o[2 * i + 1] = (x >> 32).to_u32()
     }
-    std.bytes.Bytes.into_vec(move b)
+    o[14] = c.all[1].agents.to_u32()
+    for i in 0u64..6 { o[15 + i] = c.all[i].positions.to_u32() }
+    o[21] = c.leaves.to_u32()
+    o
 }

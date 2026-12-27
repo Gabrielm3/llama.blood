@@ -1,4 +1,4 @@
-/// One step of Inkling 2 Mini: up to 128 tokens go through the 48 layer visits in one command buffer. A step with the
+/// One step of Inkling 2 Mini: up to 2,048 tokens go through the 48 layer visits in one command buffer. A step with the
 /// same shape as an earlier one is replayed as one CUDA graph.
 namespace bcpp
 
@@ -7,8 +7,13 @@ pub const INK_DECODE: u32 = 0
 pub const INK_FILL: u32 = 1
 /// Only the last row needs logits.
 pub const INK_LAST: u32 = 2
-priv const OUTPUT_OFF: u64 = 5184
-priv const STEP_BYTES: u64 = 65536
+priv const STEP_BYTES: u64 = 131072
+/// Tokens per step of a long prompt. Their 6,015 queries make 8 * 47 blocks of ik_attn_run, 2 for each of the 188 SMs of the
+/// RTX PRO 6000. One more block would cost a third round.
+pub const INK_FILL_ROWS: u64 = 2005
+/// Where the kernels of a build with BC_INK_TIMES=1 write when they run: 64 kernels of 48 visits, 16 bytes each.
+priv const TIMES_OFF: u64 = INK_OUTPUT_OFF + 4096
+priv const TIMES_BYTES: u64 = 49152
 
 /// One token of a step. Rows of one agent follow each other in order of position, and `depth` counts them from 0.
 @derive(Copy)
@@ -18,34 +23,70 @@ pub struct InkRow { pub agent: u32, pub pos: u32, pub prefix_len: u32, pub token
 @derive(Copy)
 pub struct InkOut { pub id: u32, pub id2: u32, pub top: f32, pub top2: f32 }
 
-/// The kernels of a visit. A name that ends in a digit has variants for few or many rows.
-priv const KERNELS: u64 = 25
-priv const EXTRA: u64 = 4
-priv const BLOCKS: [u32; 25] = [256, 128, 288, 256, 128, 288, 128, 128, 128, 64, 128, 192, 64, 96, 128, 128, 288, 128, 128, 160, 128, 128, 96, 128, 288]
+/// The kernels of a visit. Those with several sizes follow each other, for few rows first.
+priv const K_CTRL_DOWN: u64 = 0
+priv const K_CTRL_UP: u64 = 2
+priv const K_CTRL_BLEND: u64 = 4
+/// The same five for the MLP input come after those for the attention input.
+priv const K_CTRL_MLP: u64 = 5
+priv const K_PROJ: u64 = 10
+priv const K_PRO: u64 = 13
+priv const K_SHARED: u64 = 14
+priv const K_WIDE: u64 = 15
+priv const K_OWN: u64 = 16
+priv const K_RUN: u64 = 17
+priv const K_MERGE: u64 = 18
+priv const K_WO: u64 = 19
+priv const K_MID: u64 = 22
+priv const K_ROUTER: u64 = 23
+priv const K_ROUTE: u64 = 26
+priv const K_GROUP: u64 = 27
+priv const K_UP: u64 = 29
+priv const K_ACT: u64 = 31
+priv const K_DOWN: u64 = 32
+priv const K_SUM: u64 = 34
+priv const K_POST: u64 = 35
+priv const K_FETCH: u64 = 37
+/// The projection in two parts, for few rows: what the attention needs, then the gate.
+priv const K_PROJ_PART: u64 = 39
+priv const KERNELS: u64 = 43
+/// Then the kernels that run once per step.
+priv const K_EMBED: u64 = 43
+priv const K_HEAD: u64 = 44
+priv const K_ARGMAX: u64 = 47
+priv const ALL_KERNELS: u64 = 48
 
-/// The name of kernel `k` of a visit to layer `l`. After the last visit come the kernels that run once per step.
-priv fn kernel_name(k: u64, l: u64) -> str {
-    let names = [
-        "ik_ctrl_down", "ik_ctrl_up", "ik_ctrl_blend", "ik_ctrl_down", "ik_ctrl_up", "ik_ctrl_blend", "ik_proj_t1", "ik_proj_t4", "ik_pro",
-        "ik_attn_shared_b5", "ik_attn_shared_b8", "ik_attn_shared_b16", "ik_attn_own", "ik_merge", "ik_wo_t1", "ik_wo_t4", "ik_mid",
-        "ik_router_t1", "ik_router_t4", "ik_route", "ik_group", if l < INK_FP8_LAYER { "ik_up_nv4" } else { "ik_up_mx8" }, "ik_act",
-        if l < INK_FP8_LAYER { "ik_down_nv4" } else { "ik_down_mx8" }, "ik_post", "ik_embed", "ik_head_t1", "ik_head_t4", "ik_argmax",
+/// A kernel, the threads of its block, and the option that it gets with the number of the visit.
+priv struct Kernel { name: str, block: u32, op: u32 }
+
+priv fn k(name: str, block: u32, op: u32) -> Kernel { Kernel { name: "ik_$name", block, op } }
+
+priv fn ink_kernels(fp8: bool) -> Vec<Kernel> {
+    let kind = if fp8 { "mx8" } else { "nv4" }
+    [
+        k("ctrl_down_t1", 256, 0), k("ctrl_down_t4", 256, 0), k("ctrl_up_t1", 128, 0), k("ctrl_up_t8", 128, 0), k("ctrl_blend", 288, 0),
+        k("ctrl_down_t1", 256, 1), k("ctrl_down_t4", 256, 1), k("ctrl_up_t1", 128, 1), k("ctrl_up_t8", 128, 1), k("ctrl_blend", 288, 1),
+        k("proj_t1", 128, 0), k("proj_t4", 128, 0), k("proj_t8", 128, 0), k("pro", 128, 0),
+        k("attn_shared", 128, 0), k("attn_wide", 128, 0), k("attn_own", 128, 0), k("attn_run", 256, 0), k("merge", 96, 0),
+        k("wo_t1", 128, 0), k("wo_t4", 128, 0), k("wo_t8", 128, 0), k("mid", 288, 0),
+        k("router_t1", 128, 0), k("router_t4", 128, 0), k("router_t8", 128, 0), k("route", 288, 0), k("group", 512, 8), k("group", 512, 32),
+        k("up_${kind}_t1", 128, 0), k("up_${kind}_t4", 128, 0), k("act", 160, 0), k("down_${kind}_t1", 128, 0), k("down_${kind}_t4", 128, 0),
+        k("sum", 288, 0), k("post", 288, 0), k("post", 288, 1), k("fetch", 64, 0), k("fetch", 64, 1), k("proj_t1", 128, 1), k("proj_t1", 128, 2), k("proj_t4", 128, 1), k("proj_t4", 128, 2),
+        k("embed", 288, 0), k("head_t1", 128, 0), k("head_t4", 128, 0), k("head_t8", 128, 0), k("argmax", 256, 0),
     ]
-    names[k].clone()
 }
 
 priv fn visit_layer(v: u64) -> u64 { if v < 6 { v } else if v < 42 { 6 + (v - 6) % 12 } else { v - 24 } }
 
-/// Every pipeline of a step, by visit and kernel.
+/// The pipelines of a step: KERNELS per visit, then those that run once.
 pub fn ink_pipes(g: Gpu) -> Vec<Pipe> needs { GpuSys } fails { GpuError } {
     let out: Vec<Pipe> = []
     for v in 0u64..INK_VISITS {
-        for k in 0u64..KERNELS {
-            let op: u32 = if k >= 3 && k < 6 { 65536 } else { 0 }
-            out.push(g.pipeline(kernel_name(k, visit_layer(v)), [INK_ROWS.to_u32(), 24, 8, 128, op + v.to_u32()])?)
-        }
+        let list = ink_kernels(visit_layer(v) >= INK_FP8_LAYER)
+        for k in 0u64..KERNELS { out.push(g.pipeline(list[k].name, [INK_ROWS.to_u32(), k.to_u32(), 0, 0, (list[k].op << 16) + v.to_u32()])?) }
     }
-    for k in KERNELS..KERNELS + EXTRA { out.push(g.pipeline(kernel_name(k, 0), [INK_ROWS.to_u32(), 24, 8, 128, 0])?) }
+    let once = ink_kernels(false)
+    for k in KERNELS..ALL_KERNELS { out.push(g.pipeline(once[k].name, [INK_ROWS.to_u32(), k.to_u32(), 0, 0, 0])?) }
     out
 }
 
@@ -55,16 +96,14 @@ pub struct InkGraph {
     priv s: InkScratch
     priv weights: Buf
     priv pipes: Vec<Pipe>
-    priv arena: Buf
-    priv tab: Buf
+    priv blocks: Vec<u32>
+    pub arena: Buf
+    pub caches: InkCaches
+    priv geo: [u32; 22]
     priv step_buf: Buf
     pub prefix_cap: u64
     pub agents: u64
     pub tail_cap: u64
-    /// The most tokens of one agent in one step.
-    pub run: u64
-    /// Rows per block of the shared attention: 8 or 16.
-    pub wide: u64
     /// Runs every kernel in its own command buffer and adds its GPU time to `kernel_ns`.
     pub split: bool
     pub kernel_ns: Vec<u64>
@@ -76,6 +115,8 @@ pub struct InkGraph {
     pub gpu_ns: u64
 }
 
+priv fn up_to(x: u64, of: u64) -> u64 { (x + of - 1) / of }
+
 /// Rows of a step are rounded up to one of these, so that few shapes occur.
 priv fn bucket(n: u64) -> u64 {
     let b: u64 = 1
@@ -83,35 +124,30 @@ priv fn bucket(n: u64) -> u64 {
     b
 }
 
-pub fn InkGraph.open(m: InkModel, prefix_cap: u64, agents: u64, tail_cap: u64, run: u64) -> InkGraph needs { GpuSys } fails { GpuError } {
-    let most = INK_LEAF * INK_LEAVES
-    if agents == 0 || agents > 16 || run == 0 || run > INK_ROWS { fail GpuError { message: "want 1 to 16 agents and 1 to $INK_ROWS tokens per step" } }
-    if prefix_cap > most || tail_cap > most - prefix_cap { fail GpuError { message: "a prefix of $prefix_cap and $tail_cap more tokens exceed the limit of $most tokens" } }
-    // The scratch holds the attention partials of leaves, so capacities are whole leaves.
+pub fn InkGraph.open(m: InkModel, prefix_cap: u64, agents: u64, tail_cap: u64) -> InkGraph needs { GpuSys } fails { GpuError } {
+    if agents == 0 || agents > 16 { fail GpuError { message: "want 1 to 16 agents" } }
+    if prefix_cap > INK_POSITIONS || tail_cap > INK_POSITIONS - prefix_cap { fail GpuError { message: "a prefix of $prefix_cap and $tail_cap more tokens exceed the limit of $INK_POSITIONS tokens" } }
     let cap_p = std.num.max(1, (prefix_cap + 255) / 256) * 256
     let cap_t = std.num.max(1, (tail_cap + 63) / 64) * 64
-    let c = InkCaches.new(m.s.caches, cap_p, agents, cap_t, run)
+    let c = InkCaches.new(m.s.caches, cap_p, agents, cap_t)
     let arena = m.g.buffer(c.end)?
-    let tab = m.g.buffer(4096)?
-    tab.write(0, c.bytes())?
     let step_buf = m.g.buffer(STEP_BYTES)?
     InkGraph {
-        g: m.g, s: m.s, weights: m.weights, pipes: m.pipes.clone(), arena, tab, step_buf, prefix_cap: cap_p, agents, tail_cap: cap_t, run,
-        wide: 8, split: false, kernel_ns: Vec.filled(KERNELS + EXTRA, 0u64), trace: "", inject: "", gpu_ns: 0,
+        g: m.g, s: m.s, weights: m.weights, pipes: m.pipes.clone(), blocks: [k.block for k in ink_kernels(false)], arena, caches: c, geo: c.geo(), step_buf,
+        prefix_cap: cap_p, agents, tail_cap: cap_t, split: false, kernel_ns: Vec.filled(ALL_KERNELS, 0u64), trace: "", inject: "", gpu_ns: 0,
     }
 }
 
 /// Frees the caches and the scratch.
 pub fn InkGraph.close(gr: InkGraph) needs { GpuSys } {
     gr.arena.release()
-    gr.tab.release()
     gr.step_buf.release()
 }
 
 priv struct Encoder { e: Enc, open: bool }
 
 /// Encodes kernel `k` of visit `v`. `more` keeps the next kernel in the same group, so that both run at the same time.
-priv fn InkGraph.go(mut gr: InkGraph, mut x: Encoder, v: u64, k: u64, grid: [u32; 2], more: bool) needs { GpuSys } fails { GpuError } {
+priv fn InkGraph.go(mut gr: InkGraph, mut x: Encoder, v: u64, k: u64, grid: [u64; 2], more: bool) needs { GpuSys } fails { GpuError } {
     if !x.open {
         x.e = gr.g.begin()?
         x.open = true
@@ -119,11 +155,12 @@ priv fn InkGraph.go(mut gr: InkGraph, mut x: Encoder, v: u64, k: u64, grid: [u32
     let e = x.e
     e.pipe(gr.pipes[if k < KERNELS { v * KERNELS + k } else { INK_VISITS * KERNELS + k - KERNELS }])?
     e.buf(0, gr.weights, 0)?
-    e.buf(1, gr.tab, 0)?
-    e.buf(2, gr.arena, 0)?
-    e.buf(3, gr.step_buf, 0)?
-    let block = if k < KERNELS { BLOCKS[k] } else if k == KERNELS { 288u32 } else if k == KERNELS + 3 { 1024u32 } else { 128u32 }
-    e.dispatch([grid[0], grid[1], 1], [block, 1, 1])?
+    e.buf(1, gr.arena, 0)?
+    e.buf(2, gr.step_buf, 0)?
+    e.params(3, gr.geo)?
+    let pool: u64 = if k == K_WIDE { 49152 } else if k == K_RUN { 98304 } else { 0 }
+    if pool > 0 { e.shared_mem(pool)? }
+    e.dispatch([grid[0].to_u32(), grid[1].to_u32(), 1], [gr.blocks[k], 1, 1])?
     if gr.split {
         e.submit()?
         let t = e.wait()?
@@ -134,80 +171,132 @@ priv fn InkGraph.go(mut gr: InkGraph, mut x: Encoder, v: u64, k: u64, grid: [u32
     }
 }
 
-/// Runs the rows as one step. `phase` is INK_DECODE, INK_FILL, or INK_LAST.
-pub fn InkGraph.step(mut gr: InkGraph, rows: [InkRow], phase: u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+/// Runs a step and returns the start and the end of every kernel in it.
+pub fn InkGraph.times(mut gr: InkGraph, rows: [InkRow], phase: u32) -> Vec<u8> needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let zero: Vec<u8> = Vec.filled(TIMES_BYTES, 0u8)
+    gr.step_buf.write(TIMES_OFF, zero)?
+    gr.step(rows, phase)?
+    read_bytes(gr.step_buf, TIMES_OFF, TIMES_BYTES)?
+}
+
+/// Checks the rows and writes them to the step buffer. It returns whether they are all of one stream.
+priv fn InkGraph.send(mut gr: InkGraph, rows: [InkRow], phase: u32) -> bool needs { GpuSys } fails { GpuError } {
     let n = rows.len()
-    if n == 0 || n > INK_ROWS { fail GpuError { message: "a step takes 1 to $INK_ROWS tokens, got $n" } }
+    if n == 0 || n > INK_ROWS || (phase == INK_DECODE && n > INK_FEW) { fail GpuError { message: "a step takes 1 to $INK_ROWS tokens, or $INK_FEW with logits, got $n" } }
+    let shared = rows[0].agent == INK_PREFIX
+    let one = rows[0].agent == rows[n - 1].agent
+    if !one && n > INK_FEW { fail GpuError { message: "a step takes at most $INK_FEW tokens of several agents, got $n" } }
     let b = std.bytes.Bytes.new()
     for x in [1u32, n.to_u32(), gr.agents.to_u32(), INK_ROWS.to_u32(), phase, 0u32, rows[0].prefix_len, 0u32] { b.push_u32_le(x) }
-    for x in [64u64, 4160u64, OUTPUT_OFF, 0u64] { b.push_u64_le(x) }
-    let shared = rows[0].agent == INK_PREFIX
-    let p = if shared { 0u64 } else { rows[0].prefix_len.to_u64() }
-    let last: u64 = 0
+    for x in [64u64, 64 + 32 * INK_ROWS, INK_OUTPUT_OFF, 0u64] { b.push_u64_le(x) }
+    // The convolution history is a ring of 16 positions. It gets the last 12 rows of each stream, so that the 3 before them stay.
+    let end: u64 = 0
     for i in 0u64..n {
         let r = rows[i]
+        if i == end { while end < n && rows[end].agent == r.agent { end += 1 } }
         let follows = r.depth > 0 && i > 0 && rows[i - 1].agent == r.agent && rows[i - 1].pos + 1 == r.pos && rows[i - 1].depth + 1 == r.depth
+        let first = r.depth == 0 && (i == 0 || rows[i - 1].agent != r.agent)
         let fits = if shared { r.agent == INK_PREFIX && r.pos.to_u64() < gr.prefix_cap } else {
-            r.agent.to_u64() < gr.agents && r.pos >= r.prefix_len && (r.pos - r.prefix_len).to_u64() < gr.tail_cap && r.depth.to_u64() < gr.run
+            r.agent.to_u64() < gr.agents && r.pos >= r.prefix_len && (r.pos - r.prefix_len).to_u64() < gr.tail_cap
         }
-        if !fits || !(r.depth == 0 || follows) || r.prefix_len != rows[0].prefix_len || r.token.to_u64() >= INK_VOCAB { fail GpuError { message: "bad token $i in a step" } }
-        last = std.num.max(last, r.pos.to_u64())
-        for x in [r.agent, r.pos, r.prefix_len, r.pos - r.prefix_len, r.token, if i > 0 { (i - 1).to_u32() } else { 0u32 }, r.depth, 0u32] { b.push_u32_le(x) }
+        if !fits || !(first || follows) || r.prefix_len != rows[0].prefix_len || r.token.to_u64() >= INK_VOCAB { fail GpuError { message: "bad token $i in a step" } }
+        let keep: u32 = if end - i <= 12 { 1 } else { 0 }
+        for x in [r.agent, r.pos, r.prefix_len, r.pos - r.prefix_len, r.token, if i > 0 { (i - 1).to_u32() } else { 0u32 }, r.depth, keep] { b.push_u32_le(x) }
     }
     gr.step_buf.write(0, b)?
+    one
+}
 
-    // Grid sizes for the rounded row count. `few` picks the kernels for up to 8 rows.
-    let few = n <= 8
-    let rn = bucket(n).to_u32()
-    let r8 = if few { 1u32 } else { rn / 8 }
-    let rt = if few { 1u32 } else { (rn + 31) / 32 }
-    let t: u64 = if few { 0 } else { 1 }
-    let jobs = std.num.min(8 * rn, rn + 128)
-    let s_kernel: u64 = if n <= 5 { 9 } else if gr.wide == 16 && n > 8 { 11 } else { 10 }
-    let s_rows: u32 = if s_kernel == 9 { 1 } else if s_kernel == 11 { rn / 16 } else { r8 }
-    // Leaves that all agents share, and leaves of their own.
-    let split = p / INK_LEAF
-    let shared_full = if shared { last / INK_LEAF + 1 } else { split }
-    let shared_swa = if shared { std.num.min(shared_full, 6) } else { std.num.min(split, 4) }
+/// Runs the rows as one step. `phase` is INK_DECODE, INK_FILL, or INK_LAST.
+pub fn InkGraph.step(mut gr: InkGraph, rows: [InkRow], phase: u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
+    let one = gr.send(rows, phase)?
+    let n = rows.len()
+    let shared = rows[0].agent == INK_PREFIX
+    let last: u64 = 0
+    let deep = false
+    for r in rows {
+        last = std.num.max(last, r.pos.to_u64())
+        if r.depth > 0 { deep = true }
+    }
+
+    // Grid sizes for the rounded row count. The dense products have kernels with blocks of 8, 32, and 64 rows. Up to 16
+    // rows, blocks of 8 are faster: they wait for memory less often. The head is too large for the L2 cache, so it reads its
+    // weights once.
+    let rn = bucket(n)
+    let t: u64 = if n <= 16 { 0 } else if n <= 32 { 1 } else { 2 }
+    let rt = up_to(rn, if t == 0 { 8 } else if t == 1 { 32 } else { 64 })
+    let th: u64 = if n <= 8 { 0 } else { std.num.max(t, 1) }
+    let t2: u64 = if t == 0 { 0 } else { 1 }
+    let r32 = if t == 0 { rt } else { up_to(rn, 32) }
+    let r64 = if t == 0 { rt } else { up_to(rn, 64) }
+    // A job has up to 8 rows of one expert, or 32 when there are many rows. This many jobs are possible.
+    let big: u64 = if n > 256 { 1 } else { 0 }
+    let jobs = std.num.min(8 * rn, (if big == 1 { rn / 4 } else { rn }) + 128)
+    // Many rows of one stream read all their keys in one kernel. Otherwise there are leaves that all agents share, and leaves
+    // of their own.
+    let run = shared || (one && n > 16)
+    let split = if shared { 0u64 } else { rows[0].prefix_len.to_u64() / INK_LEAF }
     let own = last / INK_LEAF - split + 1
-    let own_full = std.num.min(bucket(own), INK_LEAVES)
-    let own_swa = std.num.min(own, 5)
+    // With 1 or 2 rows ik_fetch reads weights ahead. A step with more rows reads more experts, and keeps the memory busy with them.
+    let few = n <= 2
 
     let x = Encoder { e: gr.g.begin()?, open: true }
     gr.gpu_ns = 0
-    gr.go(mut x, 0, KERNELS, [rn, 1], false)?
+    gr.go(mut x, 0, K_EMBED, [rn, 1], false)?
     for v in 0u64..INK_VISITS {
         let l = visit_layer(v)
         let full = ink_full(l)
         let looped = v >= 18 && v < 42
         if looped {
-            gr.go(mut x, v, 0, [12, r8], false)?
-            gr.go(mut x, v, 1, [216, r8], false)?
-            gr.go(mut x, v, 2, [rn, 3], false)?
+            gr.go(mut x, v, K_CTRL_DOWN + t2, [12, r32], false)?
+            gr.go(mut x, v, K_CTRL_UP + t2, [216, r64], false)?
+            gr.go(mut x, v, K_CTRL_BLEND, [rn, 3], false)?
         }
-        if gr.inject != "" { gr.replace(v, "in", gr.s.xin, 3, n)? }
+        if gr.inject != "" {
+            gr.dump(v, "made_in", gr.s.xin, 3, n, INK_D * 2)?
+            gr.replace(v, "in", gr.s.xin, 3, n)?
+        }
         if gr.trace != "" { gr.dump(v, "in", gr.s.xin, 3, n, INK_D * 2)? }
-        gr.go(mut x, v, 6 + t, [if full { 136 } else { 135 }, if few { 1 } else { rt }], false)?
-        gr.go(mut x, v, 8, [8, rn], false)?
-        let leaves = if full { shared_full } else { shared_swa }
-        if leaves > 0 { gr.go(mut x, v, s_kernel, [(8 * leaves).to_u32(), s_rows], !shared)? }
-        if !shared { gr.go(mut x, v, 12, [(8 * (if full { own_full } else { own_swa })).to_u32(), rn], false)? }
-        gr.go(mut x, v, 13, [8, rn], false)?
-        gr.go(mut x, v, 14 + t, [36, rt], false)?
-        gr.go(mut x, v, 16, [rn, 1], false)?
-        if looped {
-            gr.go(mut x, v, 3, [4, r8], false)?
-            gr.go(mut x, v, 4, [72, r8], false)?
-            gr.go(mut x, v, 5, [rn, 1], false)?
+        let panels: u64 = if full { 542 } else { 538 }
+        // The gate's weights come from memory while the attention waits for its keys.
+        let parts = !run && t < 2
+        if parts { gr.go(mut x, v, K_PROJ_PART + 2 * t, [panels - 194, rt], false)? } else { gr.go(mut x, v, K_PROJ + t, [if t == 2 { up_to(panels, 4) } else { panels }, rt], false)? }
+        // A scan of many keys would push the weights out of the L2 cache again.
+        let long = full && split > 64
+        gr.go(mut x, v, K_PRO, [8, rn], false)?
+        if few && !long { gr.go(mut x, v, K_FETCH, [36, 1], true)? }
+        if run { gr.go(mut x, v, K_RUN, [8, up_to(3 * n, 128)], false)? } else {
+            let leaves = if full { split } else { std.num.min(split, 4) }
+            if leaves > 0 {
+                // One block per 16 queries reads the same keys again, which costs more than it saves when they do not fit in the
+                // L2 cache.
+                if n <= 5 || (n <= 16 && !long) { gr.go(mut x, v, K_SHARED, [8 * leaves, up_to(3 * rn, 16)], true)? } else { gr.go(mut x, v, K_WIDE, [8 * leaves, up_to(3 * rn, 64)], true)? }
+            }
+            gr.go(mut x, v, K_OWN, [8 * (if full { bucket(own) } else { std.num.min(own, 5) }), rn], parts)?
+            if parts { gr.go(mut x, v, K_PROJ_PART + 2 * t + 1, [194, rt], false)? }
+            if few && long { gr.go(mut x, v, K_FETCH, [36, 1], true)? }
+            gr.go(mut x, v, K_MERGE, [8, rn], false)?
         }
-        if gr.inject != "" { gr.replace(v, "min", gr.s.min, 1, n)? }
-        gr.go(mut x, v, 17 + t, [2, rt], false)?
-        gr.go(mut x, v, 19, [rn, 1], false)?
-        gr.go(mut x, v, 20, [1, 1], false)?
-        gr.go(mut x, v, 21, [36, jobs], false)?
-        gr.go(mut x, v, 22, [8, rn], false)?
-        gr.go(mut x, v, 23, [36, jobs], false)?
-        gr.go(mut x, v, 24, [rn, 1], false)?
+        gr.go(mut x, v, K_WO + t, [if t == 2 { 36 } else { 144 }, rt], false)?
+        gr.go(mut x, v, K_MID, [rn, 1], false)?
+        if looped {
+            gr.go(mut x, v, K_CTRL_MLP + K_CTRL_DOWN + t2, [4, r32], false)?
+            gr.go(mut x, v, K_CTRL_MLP + K_CTRL_UP + t2, [72, r64], false)?
+            gr.go(mut x, v, K_CTRL_MLP + K_CTRL_BLEND, [rn, 1], false)?
+        }
+        if gr.inject != "" {
+            gr.dump(v, "made_min", gr.s.min, 1, n, INK_D * 2)?
+            gr.replace(v, "min", gr.s.min, 1, n)?
+        }
+        gr.go(mut x, v, K_ROUTER + t, [if t == 2 { 2 } else { 8 }, rt], false)?
+        gr.go(mut x, v, K_ROUTE, [rn, 1], false)?
+        if n > 1 { gr.go(mut x, v, K_GROUP + big, [1, 1], false)? }
+        if few { gr.go(mut x, v, K_FETCH + 1, [36, 1], true)? }
+        gr.go(mut x, v, K_UP + big, [36, jobs], false)?
+        gr.go(mut x, v, K_ACT, [8, rn], false)?
+        gr.go(mut x, v, K_DOWN + big, [36, jobs], false)?
+        if deep { gr.go(mut x, v, K_SUM, [rn, 1], false)? }
+        gr.go(mut x, v, K_POST + (if deep { 1u64 } else { 0u64 }), [rn, 1], false)?
         if gr.trace != "" {
             gr.dump(v, "att", gr.s.att, 1, n, 6144)?
             gr.dump(v, "wo", gr.s.wo, 1, n, INK_D * 2)?
@@ -220,9 +309,9 @@ pub fn InkGraph.step(mut gr: InkGraph, rows: [InkRow], phase: u32) needs { GpuSy
         }
     }
     if phase != INK_FILL {
-        let one = few || phase == INK_LAST
-        gr.go(mut x, 0, KERNELS + (if one { 1u64 } else { 2u64 }), [3126, if one { 1 } else { rt }], false)?
-        gr.go(mut x, 0, KERNELS + 3, [if phase == INK_LAST { 1 } else { rn }, 1], false)?
+        let last_only = phase == INK_LAST
+        gr.go(mut x, 0, K_HEAD + (if last_only { 0u64 } else { th }), [3126, if last_only { 1 } else if th < 2 { 1 } else { up_to(rn, 64) }], false)?
+        gr.go(mut x, 0, K_ARGMAX, [49, if last_only { 1 } else { rn }], false)?
     }
     if x.open {
         x.e.submit()?
@@ -262,7 +351,7 @@ pub fn InkGraph.logits(gr: InkGraph, i: u64) -> Vec<u8> needs { GpuSys } fails {
 
 /// The best tokens of the first `n` rows with logits.
 pub fn InkGraph.outputs(gr: InkGraph, n: u64) -> Vec<InkOut> needs { GpuSys } fails { GpuError } {
-    let raw = read_bytes(gr.step_buf, OUTPUT_OFF, n * 16)?
+    let raw = read_bytes(gr.step_buf, INK_OUTPUT_OFF, n * 16)?
     let out: Vec<InkOut> = []
     for i in 0u64..n {
         out.push(InkOut {
@@ -273,10 +362,11 @@ pub fn InkGraph.outputs(gr: InkGraph, n: u64) -> Vec<InkOut> needs { GpuSys } fa
     out
 }
 
-/// Runs tokens `ids[from..]` of one stream, up to `run` per step. `agent` is INK_PREFIX for the shared prefix.
-/// The last step gets `phase`.
+/// Runs tokens `ids[from..]` of one stream, in steps of up to 2,048. `agent` is INK_PREFIX for the shared prefix. The last
+/// step gets `phase`.
 pub fn InkGraph.fill(mut gr: InkGraph, agent: u32, prefix_len: u64, ids: [u32], from: u64, phase: u32) needs { GpuSys, std.sys.Fs } fails { GpuError } {
-    let most = if agent == INK_PREFIX { INK_ROWS } else { gr.run }
+    // A tail keeps 2,048 positions of the SWA layers, and a row reads 1,024 of them.
+    let most = if agent == INK_PREFIX || gr.tail_cap <= 2048 { INK_FILL_ROWS } else { INK_ROWS / 2 }
     let i = from
     while i < ids.len() {
         let n = std.num.min(most, ids.len() - i)
@@ -286,20 +376,25 @@ pub fn InkGraph.fill(mut gr: InkGraph, agent: u32, prefix_len: u64, ids: [u32], 
     }
 }
 
-/// Runs all but the last token of every agent. `own[a]` follows the `base` tokens of the shared prefix. A step has up to
-/// `run` tokens of each agent.
+/// Runs all but the last token of every agent. `own[a]` follows the `base` tokens of the shared prefix. Long texts run one after
+/// another, and short ones together.
 pub fn InkGraph.fill_agents(mut gr: InkGraph, own: [Vec<u32>], base: u64) needs { GpuSys, std.sys.Fs } fails { GpuError } {
     let longest: u64 = 0
     for v in own { longest = std.num.max(longest, v.len()) }
+    if longest > 256 || own.len() == 1 {
+        for a in 0u64..own.len() { gr.fill(a.to_u32(), base, own[a][0..own[a].len() - 1], 0, INK_FILL)? }
+        return
+    }
+    let each = INK_FEW / own.len()
     let done: u64 = 0
     while done + 1 < longest {
         let rows: Vec<InkRow> = []
         for a in 0u64..own.len() {
-            for x in done..std.num.max(done, std.num.min(own[a].len() - 1, done + gr.run)) {
+            for x in done..std.num.max(done, std.num.min(own[a].len() - 1, done + each)) {
                 rows.push(InkRow { agent: a.to_u32(), pos: (base + x).to_u32(), prefix_len: base.to_u32(), token: own[a][x], depth: (x - done).to_u32() })
             }
         }
         gr.step(rows, INK_FILL)?
-        done += gr.run
+        done += each
     }
 }
