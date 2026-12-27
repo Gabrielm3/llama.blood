@@ -6,7 +6,7 @@
   modal run bench/modal_inkling.py::build       our binary with the Inkling kernels, the seal check, and the job lists, no GPU
   modal run bench/modal_inkling.py::sh --cmd CMD  any command on the source tree, no GPU
   modal run bench/modal_inkling.py::reference --stages probe,oracle,baseline     the vLLM image, on the GPU
-  modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,text,llama     our build and llama.cpp, on the GPU
+  modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,text,llama,vram     our build and llama.cpp, on the GPU
   modal run bench/modal_inkling.py::build_memcheck                               the same kernels for the H100, no GPU
   modal run bench/modal_inkling.py::memcheck                                     compute-sanitizer, on an H100
   modal run bench/modal_inkling.py::check --modes trace,teacher,greedy,shared    compares the results with the reference, no GPU
@@ -215,6 +215,12 @@ def ours_gpu(stages: list[str]) -> float:
                 run("printf 'Paris is the capital of France. Tokyo is the capital of Japan. Lima is the capital of Peru.\\nThe capital of' > /tmp/p.txt"
                     " && echo '[\" Japan is\", \" Peru is\", \" France is\"]' > /tmp/s.json"
                     f" && timeout 60 /tmp/blood_cpp agents {MODEL} --inkling --prefix /tmp/p.txt --suffixes /tmp/s.json -n 8", 0, "Tokyo")
+            elif s == "vram":
+                # What the driver reports at the most, with 16 streams after 32K tokens.
+                peak = "(while sleep 0.2; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits; done > /tmp/mib) & w=$!; {}; r=$?; kill $w; echo peak $(sort -n /tmp/mib | tail -1) MiB; exit $r"
+                run(peak.format(f"timeout 60 /tmp/blood_cpp jobs {MODEL} /results/jobs/vram.json /tmp --inkling | cut -c 1-300"), 0, "MiB")
+                run(f"cp /results/gguf/{GGUF} /tmp/m.gguf")
+                run(peak.format("timeout 90 /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 32768 -ntg 32 -npl 16 -pps -kvu --output-format jsonl"), 0, "MiB")
             elif s == "llama":
                 run(f"timeout 240 bash -c '{LLAMA_BENCH}'")
             else:

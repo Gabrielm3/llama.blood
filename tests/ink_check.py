@@ -71,6 +71,7 @@ def jobs(cases_path, out):
     write("speed", [run("short", c["greedy"][0][:-1], [c["greedy"][0][-1:]], 136, profile=8)]
           + [run(f"{k}_c{n}", p, suf[:n], 136, wide=16 if n == 16 else 8, profile=8) for k, p in (("4k", p4), ("32k", p32)) for n in (1, 4, 8, 16)]
           + [run(f"{k}_c16_b8", p, suf, 128, wide=8) for k, p in (("4k", p4), ("32k", p32))])
+    write("vram", [run("32k_c16", p32, suf[:16], 32, wide=16)])
     write("shared", [run(f"{m}_c{n}{w}", p4[:3000], suf[:n], 48, private_kv=m == "private", wide=16 if w else 8)
                      for n in (1, 2, 4, 8, 16) for m, w in ((("private", ""), ("shared", ""), ("shared", "_b16")) if n == 16 else (("private", ""), ("shared", "")))])
     fill = lambda n: job(op="hidden", name="san_fill", ids=p4[:n], logits=True)
