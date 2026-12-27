@@ -83,7 +83,9 @@ def jobs(cases_path, out):
     write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2, wide=16), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2)])
     write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2, wide=16), private(40, 2)])
     write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2, wide=16), private(40, 2)])
-    write("racecheck", [run(f"san_shared{w}", p4[:3], [x[:2] for x in suf[:2]], 2, wide=w) for w in (8, 16)])
+    two = [x[:2] for x in suf[:2]]
+    # 9 rows reach the kernels for many rows, with blocks of 8 and of 16. 3 rows reach those for few.
+    write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2, wide=16), run("san_shared5", p4[:3], two, 1)])
 
 
 def nrmse(ours, ref):
