@@ -9,6 +9,7 @@
                                                       (the reference on its decode path) also for the reference against itself
   ink_check.py greedy  REF_DIR OUT_DIR                20 prompts of 128 greedy tokens
   ink_check.py shared  OUT_DIR                        shared prefix against private copies
+  ink_check.py replay  OUT_DIR                        replayed CUDA graphs against single launches
 
 OUT_DIR has what the jobs wrote, and NAME.jsonl with their output lines.
 """
@@ -71,6 +72,8 @@ def jobs(cases_path, out):
     write("speed", [run("short", c["greedy"][0][:-1], [c["greedy"][0][-1:]], 136, profile=8)]
           + [run(f"{k}_c{n}", p, suf[:n], 136, wide=16 if n == 16 else 8, profile=8) for k, p in (("4k", p4), ("32k", p32)) for n in (1, 4, 8, 16)]
           + [run(f"{k}_c16_b8", p, suf, 128, wide=8) for k, p in (("4k", p4), ("32k", p32))])
+    # The same steps through replayed CUDA graphs, and launched kernel by kernel (all but the first).
+    write("replay", [run("replay", p4[:300], suf[:4], 64), run("direct", p4[:300], suf[:4], 64, profile=63)])
     write("vram", [run("32k_c16", p32, suf[:16], 32, wide=16)])
     write("shared", [run(f"{m}_c{n}{w}", p4[:3000], suf[:n], 48, private_kv=m == "private", wide=16 if w else 8)
                      for n in (1, 2, 4, 8, 16) for m, w in ((("private", ""), ("shared", ""), ("shared", "_b16")) if n == 16 else (("private", ""), ("shared", "")))])
@@ -216,5 +219,12 @@ def shared(out, name="shared"):
     print("shared:", "PASS" if not bad else "FAIL")
 
 
+def replay(out):
+    a, b = (x for x in lines(f"{out}/replay.jsonl") if x["op"] == "run")
+    same = a["tokens"] == b["tokens"] and a["margins"] == b["margins"]
+    print(f"{a['steps']} steps of {a['agents']} agents through graphs, {b['steps']} launched directly at first: tokens and margins equal {same}")
+    print("replay:", "PASS" if same and a["steps"] == 64 and b["steps"] == 1 else "FAIL")
+
+
 if __name__ == "__main__":
-    {"jobs": jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared}[sys.argv[1]](*sys.argv[2:])
+    {"jobs": jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay}[sys.argv[1]](*sys.argv[2:])

@@ -6,7 +6,7 @@
   modal run bench/modal_inkling.py::build       our binary with the Inkling kernels, the seal check, and the job lists, no GPU
   modal run bench/modal_inkling.py::sh --cmd CMD  any command on the source tree, no GPU
   modal run bench/modal_inkling.py::reference --stages probe,oracle,baseline     the vLLM image, on the GPU
-  modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,text,llama,vram     our build and llama.cpp, on the GPU
+  modal run bench/modal_inkling.py::ours --stages smoke,parity,speed,shared,replay,text,llama,vram     our build and llama.cpp, on the GPU
   modal run bench/modal_inkling.py::build_memcheck                               the same kernels for the H100, no GPU
   modal run bench/modal_inkling.py::memcheck                                     compute-sanitizer, on an H100
   modal run bench/modal_inkling.py::check --modes trace,teacher,greedy,shared    compares the results with the reference, no GPU
