@@ -41,6 +41,49 @@ extern "C" __global__ void ik_pack_check(IK_ARGS) {
     if (bad) atomicAdd((uint32_t *)(s + sizeof(ik::InkPack)), bad);
 }
 
+namespace ik {
+// The finalizer of SplitMix64.
+static __device__ __forceinline__ uint64_t mix64(uint64_t x) {
+    x = (x ^ x >> 30) * 0xBF58476D1CE4E5B9ull;
+    x = (x ^ x >> 27) * 0x94D049BB133111EBull;
+    return x ^ x >> 31;
+}
+} // namespace ik
+
+// Copies what the prefix caches hold of n tokens to one array in w (op 0), or back (op 1), or only reads the array (op 2), and
+// adds the digests of the array to the InkSnap. The array has 16-byte units: rows of n keys or values of each FULL cache, rows
+// of the last 1,024 of each SWA cache, and the last 3 positions of each convolution history. grid (any); block 256
+extern "C" __global__ void ik_snap(IK_ARGS) {
+    using namespace ik;
+    InkSnap *p = (InkSnap *)s;
+    const uint64_t n = p->n, units = p->units;
+    const uint32_t op = p->op, near = min(p->n, EXTENT), old = min(p->n, 3u);
+    const uint64_t full = n * 16, fulls = 8 * 2 * HK * full, swa = near * 16, swas = 40 * 2 * HK * swa, conv = CONV_WIDTH / 8;
+    uint64_t sum[2] = {0, 0};
+    for (uint64_t i = blockIdx.x * 256ull + threadIdx.x; i < units; i += gridDim.x * 256ull) {
+        uint4 x;
+        if (op == 2) x = ((const uint4 *)w)[i];
+        else {
+            uint8_t *at;
+            if (i < fulls) at = a + geo.full_prefix + (i / full * geo.full_prefix_cap * 16 + i % full) * 16;
+            else if (i < fulls + swas) {
+                const uint64_t j = i - fulls, pos = n - near + j % swa / 16;
+                at = a + geo.swa_prefix + ((j / swa * geo.swa_prefix_cap + pos % geo.swa_prefix_cap) * 16 + j % 16) * 16;
+            } else {
+                const uint64_t j = i - fulls - swas, pos = n - old + j / conv % old;
+                at = a + geo.conv_prefix + ((j / conv / old * 16 + pos % 16) * conv + j % conv) * 16;
+            }
+            uint4 *file = (uint4 *)w + i;
+            x = op == 0 ? *(uint4 *)at : *file;
+            *(op == 0 ? file : (uint4 *)at) = x;
+        }
+        sum[0] += mix64(((uint64_t)x.y << 32 | x.x) + (2 * i + 1) * 0x9E3779B97F4A7C15ull);
+        sum[1] += mix64(((uint64_t)x.w << 32 | x.z) + (2 * i + 2) * 0x9E3779B97F4A7C15ull);
+    }
+    atomicAdd((unsigned long long *)&p->digest[0], (unsigned long long)sum[0]);
+    atomicAdd((unsigned long long *)&p->digest[1], (unsigned long long)sum[1]);
+}
+
 // Writes the layout constants of ink.cuh to the arena, so that the host can compare them with its own.
 extern "C" __global__ void ik_layout(IK_ARGS) {
     using namespace ik;

@@ -40,6 +40,8 @@ struct InkGeo {
 // One matrix to pack: `rows` rows of `row_bytes` bytes at `raw` in the arena, and its packed form at
 // `packed` in the weights. kind 0 is BF16, kind 1 is expert codes.
 struct InkPack { uint64_t raw, packed; uint32_t rows, row_bytes, kind, pad; };
+// A copy between the prefix caches and a snapshot file of 16 * units bytes (load.cu). The kernel adds up the digests.
+struct InkSnap { uint64_t units, digest[2]; uint32_t n, op; };
 struct InkOut { uint32_t id, id2; float top, top2; };
 static_assert(sizeof(InkStep) == 64 && offsetof(InkStep, rows_off) == 32, "InkStep");
 static_assert(sizeof(InkRow) == 32 && offsetof(InkRow, parent) == 20, "InkRow");

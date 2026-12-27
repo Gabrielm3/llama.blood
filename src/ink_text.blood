@@ -4,11 +4,12 @@ namespace bcpp
 /// The model ends its message with this token.
 priv const INK_EOS: u32 = 200006
 
-priv struct InkMade { tokens: Vec<Vec<u32>>, shared: u64, vram: u64, fill_ns: u64, decode_ns: u64, steps: u64 }
+priv struct InkMade { tokens: Vec<Vec<u32>>, shared: u64, restored: u64, vram: u64, fill_ns: u64, decode_ns: u64, steps: u64 }
 
 /// Up to `n` greedy tokens after each prompt. The tokens that all prompts start with run once, and every agent reads them.
-/// With `stream`, the text of the first prompt is written as it arrives.
-priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u32, stream: bool) -> InkMade needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+/// With `stream`, the text of the first prompt is written as it arrives. With `snaps`, that directory keeps the shared tokens for
+/// the next run.
+priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u32, stream: bool, snaps: str) -> InkMade needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let na = prompts.len()
     if na == 0 { fail GpuError { message: "there are no prompts" } }
     let least = prompts[0].len()
@@ -23,8 +24,10 @@ priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u3
     while np + 1 < least && all_have(prompts, np) { np += 1 }
     let gr = InkGraph.open(m, np, na, most - np + n.to_u64())?
     let vram = g.info(2)
+    let store = InkSnaps.open(m, snaps, INK_SNAP_LIMIT, INK_SNAP_RESERVE)?
     let t0 = std.perf.now_ns()
-    gr.fill(INK_PREFIX, 0, prompts[0][0..np], 0, INK_FILL)?
+    let restored = store.load(gr, prompts[0][0..np])
+    gr.fill(INK_PREFIX, 0, prompts[0][0..np], restored, INK_FILL)?
     let own: Vec<Vec<u32>> = []
     for p in prompts {
         let v: Vec<u32> = [p[i] for i in np..p.len()]
@@ -60,8 +63,9 @@ priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u3
     }
     if stream { write_text("${dec.finish()}\n")? }
     let t2 = std.perf.now_ns()
+    let _saved = store.save(gr, prompts[0][0..np])?
     gr.close()
-    InkMade { tokens: made, shared: np, vram, fill_ns: t1 - t0, decode_ns: t2 - t1, steps }
+    InkMade { tokens: made, shared: np, restored, vram, fill_ns: t1 - t0, decode_ns: t2 - t1, steps }
 }
 
 /// Whether all prompts have the same token at `i`.
@@ -74,14 +78,14 @@ priv fn write_text(text: str) needs { std.sys.Stdio } fails { GpuError } {
     try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" } }
 }
 
-priv const INK_GENERATE: str = "usage: blood_cpp generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort none|minimal|low|medium|high|xhigh|max]] [--json]"
-priv const INK_AGENTS: str = "usage: blood_cpp agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [--json]"
+priv const INK_GENERATE: str = "usage: blood_cpp generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort none|minimal|low|medium|high|xhigh|max]] [--kv-cache-dir DIR] [--json]"
+priv const INK_AGENTS: str = "usage: blood_cpp agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [--kv-cache-dir DIR] [--json]"
 
 /// Runs `generate` or `agents`, as `args[0]` says. Greedy only.
 pub fn ink_text(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
     let many = args[0] == "agents"
     let usage = if many { INK_AGENTS } else { INK_GENERATE }
-    let known: Vec<str> = if many { ["--prefix", "--suffixes", "-n"] } else { ["--file", "--prompt", "-n", "--system", "--effort"] }
+    let known: Vec<str> = if many { ["--prefix", "--suffixes", "-n", "--kv-cache-dir"] } else { ["--file", "--prompt", "-n", "--system", "--effort", "--kv-cache-dir"] }
     let given: Map<str, str> = Map.new<str, str>()
     let json = false
     let chat = false
@@ -117,12 +121,12 @@ pub fn ink_text(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails {
     }
     let g = Gpu.open()?
     let m = InkModel.open(g, args[1], false)?
-    let r = complete(g, m, tok, prompts, n, !json && !many)?
+    let r = complete(g, m, tok, prompts, n, !json && !many, given.get("--kv-cache-dir") ?? "")?
     if json {
         let ts: str = ""
         for a in 0u64..r.tokens.len() { ts.push("${if a > 0 { ", " } else { "" }}${json_ids(r.tokens[a])}") }
         let head = if many { "" } else { "\"prompt_ids\": ${json_ids(prompts[0])}, " }
-        write_text("{$head\"shared\": ${r.shared}, \"tokens\": [$ts], \"fill_ms\": ${ms(r.fill_ns)}, \"decode_ms\": ${ms(r.decode_ns)}, \"steps\": ${r.steps}, \"vram_bytes\": ${r.vram}}\n")?
+        write_text("{$head\"shared\": ${r.shared}, \"restored\": ${r.restored}, \"tokens\": [$ts], \"fill_ms\": ${ms(r.fill_ns)}, \"decode_ms\": ${ms(r.decode_ns)}, \"steps\": ${r.steps}, \"vram_bytes\": ${r.vram}}\n")?
     } else if many {
         for a in 0u64..r.tokens.len() {
             let dec = Utf8Decoder.new()

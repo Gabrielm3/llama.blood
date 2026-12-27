@@ -10,6 +10,7 @@
   ink_check.py greedy  REF_DIR OUT_DIR                20 prompts of 128 greedy tokens
   ink_check.py shared  OUT_DIR                        shared prefix against private copies
   ink_check.py replay  OUT_DIR                        replayed CUDA graphs against single launches
+  ink_check.py snap    OUT_DIR                        a prefix from a snapshot against one that was just read
 
 OUT_DIR has what the jobs wrote, and NAME.jsonl with their output lines.
 """
@@ -52,7 +53,7 @@ def lines(path):
 
 def jobs(cases_path, out):
     c = json.load(open(cases_path))
-    base = dict(op="run", name="", inject="", ids=[], prefix=[], suffixes=[], n=0, private_kv=False, logits=False, profile=0, times=False)
+    base = dict(op="run", name="", inject="", ids=[], prefix=[], suffixes=[], n=0, private_kv=False, logits=False, profile=0, times=False, snaps="")
     job = lambda **k: {**base, **k}
     run = lambda name, prefix, suffixes, n, **k: job(name=name, prefix=prefix, suffixes=suffixes, n=n, **k)
     os.makedirs(out, exist_ok=True)
@@ -78,6 +79,12 @@ def jobs(cases_path, out):
     # The 32K prompt 4 times over. The last copy must not change what the model can read in the first.
     write("long", [run(f"128k_c{n}", p32 * 4, suf[:n], 32) for n in (1, 16)])
     # A private copy of the prefix goes through the kernel for many rows of one stream, and a shared one through leaves.
+    # A prefix that is saved, loaded in the next process, and loaded for a longer prefix. Then its file is damaged.
+    more = p32 + p4[:300]
+    kept = lambda name, prefix, n: run(name, prefix, suf[:n], 32, snaps="/tmp/snaps")
+    write("snap", [kept("cold_c16", p32, 16)])
+    write("snap_warm", [kept("warm_c16", p32, 16), kept("warm_c1", p32, 1), run("more_plain", more, suf[:2], 32), kept("more_kept", more, 2)])
+    write("snap_damaged", [kept("damaged_c16", p32, 16)])
     write("shared", [run(f"{m}_c{n}", p4[:3000], suf[:n], 48, private_kv=m == "private") for n in (1, 2, 4, 8, 16) for m in ("private", "shared")]
           + [run("long_private_c1", p32, suf[:1], 32, private_kv=True)] + [run(f"long_c{n}", p32, suf[:n], 32) for n in (1, 6, 16)])
     fill = lambda n: job(op="hidden", name="san_fill", ids=p4[:n], logits=True)
@@ -239,6 +246,19 @@ def shared(out, name="shared"):
     print("shared:", "PASS" if not bad else "FAIL")
 
 
+def snap(out):
+    r = {x["name"]: x for n in ("snap", "snap_warm", "snap_damaged") for x in lines(f"{out}/{n}.jsonl") if x["op"] == "run"}
+    same = lambda a, b, n: r[a]["tokens"][:n] == r[b]["tokens"][:n] and r[a]["margins"][:n] == r[b]["margins"][:n]
+    ok = same("cold_c16", "warm_c16", 16) and same("cold_c16", "warm_c1", 1) and same("cold_c16", "damaged_c16", 16) and same("more_plain", "more_kept", 2)
+    got = {k: (r[k]["restored"], r[k]["saved"]) for k in ("cold_c16", "warm_c16", "warm_c1", "more_kept", "damaged_c16")}
+    ok = ok and got == {"cold_c16": (0, True), "warm_c16": (32768, False), "warm_c1": (32768, False), "more_kept": (32768, True), "damaged_c16": (0, True)}
+    for k, x in r.items():
+        print(f"{k}: prefix {x['prefix_ms']:.0f} ms, first token of all agents after {x['prefix_ms'] + x['first_ms']:.0f} ms, save {x.get('save_ms', 0):.0f} ms")
+    cold, warm = (r[k]["prefix_ms"] + r[k]["first_ms"] for k in ("cold_c16", "warm_c16"))
+    print(f"16 agents after {r['cold_c16']['prefix']} shared tokens: {cold:.0f} ms cold, {warm:.0f} ms from the file ({cold / warm:.1f} times), {r['warm_c16']['first_ms']:.0f} ms from memory ({cold / r['warm_c16']['first_ms']:.1f} times)")
+    print("snap:", "PASS" if ok else "FAIL", got)
+
+
 def replay(out):
     a, b = (x for x in lines(f"{out}/replay.jsonl") if x["op"] == "run")
     same = a["tokens"] == b["tokens"] and a["margins"] == b["margins"]
@@ -276,4 +296,4 @@ def times(out, *names):
 
 
 if __name__ == "__main__":
-    {"jobs": jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay, "times": times}[sys.argv[1]](*sys.argv[2:])
+    {"jobs": jobs, "inject": inject, "trace": trace, "teacher": teacher, "greedy": greedy, "shared": shared, "replay": replay, "snap": snap, "times": times}[sys.argv[1]](*sys.argv[2:])

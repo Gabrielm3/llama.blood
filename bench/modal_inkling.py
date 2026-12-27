@@ -250,6 +250,14 @@ def ours_gpu(stages: list[str]) -> float:
                 run(peak.format(f"timeout 60 /tmp/blood_cpp jobs {MODEL} /results/jobs/vram.json /tmp --inkling | cut -c 1-300"), 0, "MiB")
                 run(f"cp /results/gguf/{GGUF} /tmp/m.gguf")
                 run(peak.format("timeout 90 /llama/build/bin/llama-batched-bench -m /tmp/m.gguf -ngl 99 -fa on -c 40960 -b 2048 -ub 2048 -npp 32768 -ntg 32 -npl 16 -pps -kvu --output-format jsonl"), 0, "MiB")
+            elif s == "snap":
+                # Three processes: one saves a prefix, one loads it, and one finds that the files were damaged.
+                jobs = "set -o pipefail; timeout 60 /tmp/blood_cpp jobs {} /results/jobs/{}.json /tmp --inkling 2>&1 | tee /results/ours/{}.jsonl"
+                run("rm -rf /tmp/snaps; " + jobs.format(MODEL, "snap", "snap"), 0, '"saved":true')
+                run("ls -la /tmp/snaps; for f in /tmp/snaps/*.ink; do dd if=$f of=/dev/null bs=64M iflag=direct 2>&1 | tail -1; done; df -h /tmp | tail -1")
+                run(jobs.format(MODEL, "snap_warm", "snap_warm"), 0, '"restored":32768')
+                run("python3 -c 'import glob\nfor p in glob.glob(\"/tmp/snaps/*.ink\"):\n  f = open(p, \"r+b\"); f.seek(500_000_001); x = f.read(1)[0]; f.seek(500_000_001); f.write(bytes([x ^ 4]))'")
+                run(jobs.format(MODEL, "snap_damaged", "snap_damaged"), 0, "wrong digest")
             elif s == "llama":
                 run(f"timeout 240 bash -c '{LLAMA_BENCH}'")
             else:

@@ -402,7 +402,7 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
 }
 // The Inkling 2 kernels take 3 buffers and InkGeo. Their block sizes, from kernels/cuda/inkling/*.cu.
 static const struct { const char *name; uint32_t block; } bc_ink[] = {
-    {"ik_pack", 256}, {"ik_pack_check", 256}, {"ik_layout", 256}, {"ik_embed", 288}, {"ik_mid", 288}, {"ik_sum", 288}, {"ik_post", 288},
+    {"ik_pack", 256}, {"ik_pack_check", 256}, {"ik_layout", 256}, {"ik_snap", 256}, {"ik_embed", 288}, {"ik_mid", 288}, {"ik_sum", 288}, {"ik_post", 288},
     {"ik_ctrl_down_t1", 256}, {"ik_ctrl_down_t4", 256}, {"ik_ctrl_up_t1", 128}, {"ik_ctrl_up_t8", 128}, {"ik_ctrl_blend", 288},
     {"ik_proj_t1", 128}, {"ik_proj_t4", 128}, {"ik_proj_t8", 128}, {"ik_wo_t1", 128}, {"ik_wo_t4", 128}, {"ik_wo_t8", 128},
     {"ik_router_t1", 128}, {"ik_router_t4", 128}, {"ik_router_t8", 128}, {"ik_head_t1", 128}, {"ik_head_t4", 128}, {"ik_head_t8", 128},
