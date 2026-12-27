@@ -3,6 +3,7 @@
   ink_http.py check BINARY MODEL_DIR OUT.json            both APIs of llama-blood-server, and that no way to reuse a prompt changes a token
   ink_http.py agents OUT.json MODEL_NAME PROMPT.txt AGENTS TEMPERATURES ROUNDS RESTARTS CMD...   coding agents on one repository, for any OpenAI-style server
   ink_http.py replies OUT.json MODEL_NAME PROMPTS.json AGENTS CMD...   replies for tests/ink_quality.py, from any such server
+  ink_http.py needles OUT.json DATA_DIR PORT             the speed of one stream after the prompts of the retrieval test, one of each length
 
 `agents` sends AGENTS requests at the same time. All have PROMPT.txt as the system message and a question of their own, and get 512
 tokens, also when the model would end its reply before. First all rounds run once with another document and short
@@ -204,8 +205,12 @@ def replies(out: str, model: str, prompts: str, count: int, cmd: list[str]) -> N
     items = json.load(open(prompts))
     srv = Server(cmd, wait=420)
     try:
-        t = time.monotonic()
         body = lambda x: {"model": model, "messages": [{"role": "user", "content": x["prompt"]}], "max_tokens": x["max_tokens"], "temperature": 0}
+        # A rehearsal with the words in reverse. vLLM still gets faster for minutes after it, so its tok/s here is no steady speed.
+        back = [body({"prompt": " ".join(reversed(x["prompt"].split())), "max_tokens": 64}) for x in items[:2 * count]]
+        for i in (0, count):
+            together(srv.port, back[i:i + count])
+        t = time.monotonic()
         with concurrent.futures.ThreadPoolExecutor(count) as pool:
             got = list(pool.map(lambda x: stream(srv.port, body(x)), items))
         took = time.monotonic() - t
@@ -215,8 +220,20 @@ def replies(out: str, model: str, prompts: str, count: int, cmd: list[str]) -> N
     finally:
         srv.close()
     tokens = sum(x.tokens for x in got)
-    json.dump({"cmd": cmd, "seconds": took, "tokens": tokens, "replies": [{"id": x["id"], "thinking": r.thinking, "text": r.text, "tokens": r.tokens, "why": r.why} for x, r in zip(items, got)]}, open(out, "w"))
+    json.dump({"cmd": cmd, "start_s": srv.start_s, "seconds": took, "tokens": tokens, "replies": [{"id": x["id"], "thinking": r.thinking, "text": r.text, "tokens": r.tokens, "why": r.why, "prompt_tokens": r.prompt_tokens,
+                                                                         "first_s": r.first - r.start, "last_s": r.last - r.start} for x, r in zip(items, got)]}, open(out, "w"))
     print(f"replies: PASS, {len(got)} replies, {tokens} tokens in {took:.1f} s, {tokens / took:.0f} tok/s, {sum(r.why == 'length' for r in got)} cut", flush=True)
+
+
+def needles(out: str, data: str, port: int) -> None:
+    seen: dict[int, dict] = {}
+    for line in open(f"{data}/examples.jsonl"):
+        x = json.loads(line)
+        if x["context_length"] not in seen:
+            r = stream(port, ask("", "", 1024) | {"messages": [{"role": "user", "content": open(f"{data}/prompts/{x['prompt_sha256']}.txt").read()}], "reasoning_effort": "none"})
+            seen[x["context_length"]] = {"id": x["id"], "prompt_tokens": r.prompt_tokens, "tokens": r.tokens, "first_s": r.first - r.start, "decode_tok_s": (r.tokens - 1) / (r.last - r.first), "hit": x["expected"] in r.text}
+            print(seen[x["context_length"]], flush=True)
+    json.dump(seen, open(out, "w"))
 
 
 TOOL = {"type": "function", "function": {"name": "get_weather", "description": "The weather in a city now.", "parameters": {"type": "object", "properties": {"city": {"type": "string"}}, "required": ["city"]}}}
@@ -339,6 +356,8 @@ def check(binary: str, model: str, out: str) -> None:
 if __name__ == "__main__":
     if sys.argv[1] == "check":
         check(*sys.argv[2:5])
+    elif sys.argv[1] == "needles":
+        needles(sys.argv[2], sys.argv[3], int(sys.argv[4]))
     else:
         o, name, file, n, *command = sys.argv[2:]
         if sys.argv[1] == "replies":

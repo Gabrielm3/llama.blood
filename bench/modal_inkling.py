@@ -12,7 +12,8 @@
                                                 replies:MODE and niah:MODE (quality), with a MODE of SPEC
   modal run bench/modal_inkling.py::questions --cmd prompts   the prompts of the quality checks. --cmd ze:vllm_plain scores replies. No GPU
   modal run bench/modal_inkling.py::build_h100                                   the same for the H100, no GPU. ours, reference, and check take --h100
-  modal run bench/modal_inkling.py::memcheck                                     compute-sanitizer, on an H100
+  modal run bench/modal_inkling.py::memcheck                                     compute-sanitizer, on an H100. --checks memcheck,racecheck:racecheck
+                                                picks some of CHECKS, and --cover "" skips the list of kernels that the jobs reach
   modal run bench/modal_inkling.py::check --modes trace,teacher,greedy,shared    compares the results with the reference, no GPU
 
 GPU rules: one container, one job at a time, a timeout of 10 minutes, and every compile on a CPU. Each GPU
@@ -48,7 +49,7 @@ HTTP = "mkdir -p /tmp/http && cp /results/bin/*.py /tmp/http/ && timeout {} pyth
 SPEC = {"plain": "", "ze": "--spec dflash2", "mze": "--spec dflash2 --ze-mode mze", "sb": "--spec dflash2 --ze-mode sb", "sb60": "--spec dflash2 --ze-mode sb:0.6"}
 # vLLM with room for 16 agents on a prompt of 32K: alone, with the drafter of the checkpoint as in the recipe of vLLM, with fewer
 # guesses for many requests, and with our drafter, of which it accepts no guess. Double braces, because the client fills in {port}.
-VLLM = (f"vllm serve {MODEL} --port {{port}} --served-model-name m --max-model-len 40960 --max-num-seqs 16 --max-num-batched-tokens 40960"
+VLLM = (f"vllm serve {MODEL} --port {{port}} --served-model-name m --reasoning-parser inkling --max-model-len 40960 --max-num-seqs 16 --max-num-batched-tokens 40960"
         " --gpu-memory-utilization 0.85 --limit-mm-per-prompt.image 0 --seed 0")
 DSPARK = '{{"method":"dspark","num_speculative_tokens":7,"draft_sample_method":"probabilistic"'
 VLLM_SPEC = {"plain": "", "dspark": f" --speculative-config '{DSPARK}}}}}'", "dspark3": f" --speculative-config '{DSPARK},\"num_speculative_tokens_per_batch_size\":[[1,2,7],[3,32,3]]}}}}'",
@@ -343,7 +344,7 @@ def work(stages: list[str], tag: str, usd_per_s: float) -> float:
     out = f"/results/ours{tag}"
     t = time.monotonic()
     try:
-        run(f"for x in blood_cpp blood_cpp_times llama-blood-server; do cp /results/bin/${{x}}{tag} /tmp/$x; done; chmod +x /tmp/*blood*; mkdir -p {out} && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
+        run(f"for x in blood_cpp blood_cpp_times llama-blood-server; do cp /results/bin/${{x}}{tag} /tmp/$x; done; chmod +x /tmp/*blood*; mkdir -p {out} && sha256sum /tmp/*blood* && nvidia-smi --query-gpu=name,driver_version,memory.used,clocks.sm --format=csv,noheader")
         for s in stages:
             kind, _, name = s.partition(":")
             server = f"/tmp/llama-blood-server {MODEL} --port {{port}} --kv-cache-dir /tmp/kv {SPEC.get(name, '')}"
@@ -383,12 +384,15 @@ def work(stages: list[str], tag: str, usd_per_s: float) -> float:
             elif kind == "replies":
                 run("rm -rf /tmp/kv && " + HTTP.format(400, "replies", out, f"replies_{name}", f"/results/quality/prompts.json 16 {server} --ctx 8192 --tail 8192"), 0, "replies: PASS")
             elif kind == "niah":
-                # The retrieval test of inkling-verify: 15 prompts each of 4K, 32K, 64K, and 128K tokens.
-                # 128 tokens is the limit of the test. The model thinks at effort none too, and mostly runs out of tokens before it answers.
-                run(f"rm -rf /results/quality/niah_{name} && (/tmp/llama-blood-server {MODEL} --port 8099 --ctx 135168 --tail 4096 {SPEC[name]} > /tmp/niah.log 2>&1 &)"
-                    " && until curl -fs http://127.0.0.1:8099/health > /dev/null; do sleep 0.2; done && cd /verify"
-                    " && OPENAI_API_KEY=local timeout 560 venv/bin/python -m inkling_verify.benchmarks.niah run --data-dir /results/quality/niah_data --api openai-completions --model m"
-                    f" --base-url http://127.0.0.1:8099/v1 --max-output-tokens 128 --concurrency 1 --output /results/quality/niah_{name} 2>&1 | tail -5; cat /results/quality/niah_{name}/summary.json; pkill llama-blood")
+                # The retrieval test of inkling-verify: 15 prompts each of 4K, 32K, 64K, and 128K tokens. The model thinks at effort none
+                # too, so a reply needs more than 128 tokens. The default limit of the test is 4,096. Then the speed of one stream.
+                data, dest = "/results/quality/niah_data", f"/results/quality/niah_{name}_1024"
+                run(f"rm -rf {dest}; cp /results/bin/*.py /tmp/; (/tmp/llama-blood-server {MODEL} --port 8099 --ctx 135168 --tail 4096 {SPEC[name]} > /tmp/niah.log 2>&1 &)"
+                    "; (while sleep 0.2; do nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits; done > /tmp/mib) & w=$!"
+                    "; timeout 90 bash -c 'until curl -fs http://127.0.0.1:8099/health > /dev/null; do sleep 0.2; done' || { cat /tmp/niah.log; kill $w; exit 1; }; cd /verify"
+                    " && OPENAI_API_KEY=local timeout 500 venv/bin/python -m inkling_verify.benchmarks.niah run --data-dir " + data + " --api openai-completions --model m"
+                    f" --base-url http://127.0.0.1:8099/v1 --max-output-tokens 1024 --concurrency 1 --output {dest} 2>&1 | tail -5; cat {dest}/summary.json"
+                    f"; python3 /tmp/ink_http.py needles {dest}/speed.json {data}/niah 8099; kill $w; sort -n /tmp/mib | tail -1 > {dest}/peak_mib; echo peak $(cat {dest}/peak_mib) MiB; cat /tmp/niah.log; pkill llama-blood", 0, '"status": "completed"')
             elif s == "probe":
                 run(f"cp /results/bin/ink_probe{tag} /tmp/p && chmod +x /tmp/p && /tmp/p | tee {out}/probe.json", 0, '"mma_ok": true')
             elif s == "llama_server":
@@ -434,21 +438,39 @@ def build_h100(times: bool = False):
     results.commit()
 
 
-@app.function(image=dev, gpu="H100", cpu=8, memory=65536, timeout=600, max_containers=1, scaledown_window=2, volumes=VOLUMES)
-def memcheck_gpu(tools: list[str]) -> float:
-    """compute-sanitizer over every Inkling kernel. It does not support the RTX PRO 6000 (tools of CUDA 12.9.1 and 13.5)."""
+@app.function(image=dev, gpu="H100", cpu=8, memory=65536, timeout=900, max_containers=1, scaledown_window=2, volumes=VOLUMES)
+def memcheck_gpu(checks: list[str], cover: list[str]) -> float:
+    """compute-sanitizer over every Inkling kernel. It does not support the RTX PRO 6000 (tools of CUDA 12.9.1 and 13.5).
+    A check is TOOL:LIST:SECONDS, or TOOL:LIST:SECONDS:REGEX to check only the kernels with such a name."""
     t = time.monotonic()
     bad = []
+    jobs = f"/tmp/blood_cpp_h100 jobs {MODEL} /results/jobs/{{}}.json /tmp/out --inkling --drafter {DRAFTER}"
+    plant = "compute-sanitizer --tool memcheck --error-exitcode 9 {} /tmp/ink_probe_h100 oob 2>&1 | cut -c 1-200 | head -5; exit ${{PIPESTATUS[0]}}"
     try:
-        run("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && cp /results/bin/*_h100 /tmp/ && chmod +x /tmp/*_h100 && mkdir -p /results/memcheck")
+        run("nvidia-smi --query-gpu=name,driver_version --format=csv,noheader && cp /results/bin/*_h100 /tmp/ && chmod +x /tmp/*_h100 && sha256sum /tmp/blood_cpp_h100 && mkdir -p /results/sanitizer /tmp/out")
         run("/tmp/ink_probe_h100 mma", 0, '"mma_ok": true')
-        run("compute-sanitizer --tool memcheck --error-exitcode 9 /tmp/ink_probe_h100 oob 2>&1 | cut -c 1-200 | head -5; exit ${PIPESTATUS[0]}", 9, "Invalid __global__ read")
-        for tool in tools:
+        # The planted fault is in read_k. A filter must find it when it names that kernel, and only then.
+        run(plant.format(""), 9, "Invalid __global__ read")
+        run(plant.format("--kernel-name 'regex=(ik_attn_wide|read_k)'"), 9, "Invalid __global__ read")
+        run("(" + plant.format("--kernel-name 'regex=(ik_attn_wide|ik_snap)'") + "); echo unnamed: $?", 0, "unnamed: 0")
+        for x in checks:
+            tool, name, limit, *only = x.split(":")
+            log = f"/results/sanitizer/{tool}_{name}{'_some' if only else ''}.log"
+            pick = f"--kernel-name 'regex={only[0]}'" if only else ""
             try:
-                run(f"timeout 260 compute-sanitizer --tool {tool} --error-exitcode 9 /tmp/blood_cpp_h100 jobs {MODEL} /results/jobs/{tool}.json /results/memcheck --inkling --drafter {DRAFTER}"
-                    f" > /results/memcheck/{tool}.log 2>&1; r=$?; cut -c 1-420 /results/memcheck/{tool}.log | (head -30; echo ...; tail -6); exit $r", 0, " 0 errors" if tool != "racecheck" else "0 hazards displayed (0 errors, 0 warnings)")
+                run(f"rm -rf /tmp/snaps; timeout {limit} compute-sanitizer --tool {tool} --error-exitcode 9 {pick} {jobs.format(name)} > {log} 2>&1; r=$?; cut -c 1-420 {log} | (head -30; echo ...; tail -6); exit $r",
+                    0, " 0 errors" if tool != "racecheck" else "0 hazards displayed (0 errors, 0 warnings)")
             except RuntimeError as e:
-                bad.append(f"{tool}: {e}")
+                bad.append(f"{x}: {e}")
+        # Which kernels each list launches, from the same jobs without the tool.
+        if cover: run("clang -shared -fPIC -O1 -o /tmp/k.so /src/tests/ink_kernels.c")
+        known = set(re.findall(r'\{"(ik_\w+)", \d+\}', open("/src/src/cuda_bridge.c").read()))
+        reached = {}
+        for x in cover:
+            run(f"rm -rf /tmp/snaps /tmp/k.txt; INK_KERNELS=/tmp/k.txt LD_PRELOAD=/tmp/k.so timeout 90 {jobs.format(x)} > /tmp/k.log 2>&1; r=$?; tail -1 /tmp/k.log | cut -c 1-200; exit $r")
+            reached[x] = sorted(known & set(open("/tmp/k.txt").read().split()))
+            print(f"{x}: {len(reached[x])} of {len(known)} kernels, not {sorted(known - set(reached[x]))}", flush=True)
+        if cover: json.dump(reached, open(f"/results/sanitizer/kernels_{'_'.join(cover)}.json", "w"))
     finally:
         spent = time.monotonic() - t
         print(f"GPU seconds: {spent:.0f}, about ${spent * H100_USD_PER_S:.2f}", flush=True)
@@ -458,6 +480,13 @@ def memcheck_gpu(tools: list[str]) -> float:
     return spent
 
 
+# Every tool checks all kernels that the engine can launch. racecheck needs 6 minutes for its own list, whose steps have at most 9 rows, or
+# 257 of one stream. The kernels that this list does not reach get checked alone, in the lists of memcheck.
+FEW = "^(ik_attn_wide|ik_snap|ik_proj_t4|ik_wo_t4|ik_head_t8|ik_d_(fc|kv|coef)_t4|ik_d_head_t[18]|ik_d_(qkv|o|up|down)_t8)$"
+CHECKS = [f"{t}:memcheck{i}:260" for t in ("memcheck", "synccheck", "initcheck") for i in (1, 2)] + ["racecheck:racecheck:400"] + [f"racecheck:memcheck{i}:120:{FEW}" for i in (1, 2)]
+
+
 @app.local_entrypoint()
-def memcheck(tools: str = "memcheck,synccheck,racecheck,initcheck"):
-    print(f"{tools}: PASS, {memcheck_gpu.remote(tools.split(',')):.0f} s")
+def memcheck(checks: str = "", cover: str = "memcheck1,memcheck2,racecheck"):
+    picked = [x for x in CHECKS if not checks or any(x.startswith(c) for c in checks.split(","))]
+    print(f"{picked}: PASS, {memcheck_gpu.remote(picked, [c for c in cover.split(',') if c]):.0f} s")

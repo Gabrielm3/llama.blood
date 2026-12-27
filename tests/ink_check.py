@@ -159,12 +159,14 @@ def jobs(cases_path, out):
     # Past 128 rows, past 256 keys in the prefix and in a tail, past 8 agents, and a prefix that is long enough for a snapshot.
     # The drafter has kernels for 1 agent, and for more than 16.
     many = run("san_many", p4[:40], [x[i:][:2] for i in (0, 2) for x in suf[:16]][:17], 2, **guess)
-    write("memcheck", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2), rounds(257, 9, 8), rounds(1300, 3, 2), rounds(40, 1, 2), many, kept("san_snap", p4[:600], 2)])
-    write("synccheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
-    write("initcheck", [fill(20), run("san_shared", p4[:40], suf[:3], 2), private(40, 2), rounds(40, 3, 4)])
+    # In two lists, because each run has a time limit. synccheck and initcheck use them too. The last job reads the snapshot of the one
+    # before.
+    write("memcheck1", [fill(20), run("san_shared", p4[:257], suf[:9], 2), run("san_shared8", p4[:20], suf[:9], 2), private(257, 2), rounds(257, 9, 8)])
+    write("memcheck2", [rounds(1300, 3, 2), rounds(40, 1, 2), many, kept("san_snap", p4[:600], 2), kept("san_snap_load", p4[:600], 2)])
     two = [x[:2] for x in suf[:2]]
-    # 9 rows reach the kernels for many rows, with blocks of 8 and of 16. 3 rows reach those for few. 24 rows after 257 tokens read
-    # the shared keys in ik_attn_wide.
+    # 9 rows reach the kernels for many rows, with blocks of 8 and of 16. 3 rows reach those for few. san_wide reads a leaf of shared
+    # keys in ik_attn_shared: with 2 new tokens each agent has at most 2 rows, too few for ik_attn_wide. The harness checks that kernel,
+    # and the others that this list does not reach, in the lists of memcheck.
     write("racecheck", [fill(9), run("san_shared16", p4[:9], two, 2), run("san_shared5", p4[:3], two, 1), run("san_rounds", p4[:3], two, 2, **guess, temperature=0.8, top_k=40), run("san_wide", p4[:257], [x[:2] for x in suf[:3]], 2, **guess)])
 
 
