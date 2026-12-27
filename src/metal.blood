@@ -6,6 +6,7 @@ pub shareable extern service GpuSys {
     priv fn bc_device_open(mut out_dev: u64, mut out_queue: u64) -> i32 = "bc_device_open";
     priv fn bc_device_info(dev: u64, what: u32) -> u64 = "bc_device_info";
     priv fn bc_map_file(dev: u64, path: [u8], mut out_buf: u64, mut out_file_len: u64) -> i32 = "bc_map_file";
+    priv fn bc_upload_range(dst: u64, doff: u64, path: [u8], file_off: u64, len: u64) -> i32 = "bc_upload_range";
     priv fn bc_buffer_new(dev: u64, len: u64, mut out_buf: u64) -> i32 = "bc_buffer_new";
     priv fn bc_buffer_write(buf: u64, off: u64, src: [u8]) -> i32 = "bc_buffer_write";
     priv fn bc_buffer_read(buf: u64, off: u64, mut dst: [u8]) -> i32 = "bc_buffer_read";
@@ -111,6 +112,11 @@ pub fn Buf.write(b: Buf, off: u64, src: [u8]) needs { GpuSys } fails { GpuError 
 
 pub fn Buf.read(b: Buf, off: u64, mut dst: [u8]) needs { GpuSys } fails { GpuError } {
     check(GpuSys.bc_buffer_read(b.raw, off, mut dst))?
+}
+
+/// Copies `len` bytes of the file at `path`, from byte `file_off`, to `dst` at byte `doff`.
+pub fn Buf.upload(dst: Buf, doff: u64, path: str, file_off: u64, len: u64) needs { GpuSys } fails { GpuError } {
+    check(GpuSys.bc_upload_range(dst.raw, doff, path, file_off, len))?
 }
 
 /// Copies `len` bytes of `src` from byte `soff` to `dst` at byte `doff`. Fails, copying nothing,

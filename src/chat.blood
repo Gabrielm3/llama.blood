@@ -74,24 +74,24 @@ priv fn role_name(r: ChatRole) -> str {
 }
 
 /// Plain text waiting to be encoded, and the tokens so far.
-priv struct ChatBuf {
-    ids: Vec<u32>
-    plain: str
+pub struct ChatBuf {
+    pub ids: Vec<u32>
+    pub plain: str
 }
 
-priv fn ChatBuf.flush(mut b: ChatBuf, tok: Tokenizer) {
+pub fn ChatBuf.flush(mut b: ChatBuf, tok: Tokenizer) {
     if b.plain.is_empty() { return }
     for id in tok.encode_text(b.plain) { b.ids.push(id) }
     b.plain = ""
 }
 
-priv fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError } {
+pub fn ChatBuf.mark(mut b: ChatBuf, tok: Tokenizer, name: str) fails { GpuError } {
     let .Some(id) = tok.special_id(name) else { fail GpuError { message: "this vocabulary has no special token $name" } }
     b.flush(tok)
     b.ids.push(id)
 }
 
-priv fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
+pub fn ChatBuf.text(mut b: ChatBuf, s: str) { b.plain.push(s) }
 
 /// Appends the empty thinking block that Qwen3's template writes for `enable_thinking=false`, so the
 /// model answers at once. Goes after `chat_encode`.

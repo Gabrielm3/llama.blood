@@ -1,0 +1,186 @@
+/// Where the weights, the scratch, and the caches of Inkling 2 Mini are in GPU memory. The kernels have the same
+/// numbers in kernels/cuda/inkling/ink.cuh. `InkModel.open` compares both lists before it loads a weight.
+namespace bcpp
+
+pub const INK_D: u64 = 2304
+pub const INK_LAYERS: u64 = 24
+pub const INK_VISITS: u64 = 48
+pub const INK_VOCAB: u64 = 200058
+pub const INK_VOCAB_ROWS: u64 = 201024
+/// Rows the scratch holds, so the most tokens in one step.
+pub const INK_ROWS: u64 = 128
+/// Keys per attention partial, and partials per row.
+pub const INK_LEAF: u64 = 256
+pub const INK_LEAVES: u64 = 168
+/// `InkRow.agent` of a token of the shared prefix.
+pub const INK_PREFIX: u32 = 16
+/// Layers from here on have MXFP8 experts.
+pub const INK_FP8_LAYER: u64 = 20
+/// bf16 values of convolution history per position.
+priv const CONV_WIDTH: u64 = 6656
+
+priv fn up256(x: u64) -> u64 { (x + 255) / 256 * 256 }
+
+/// Reserves `n` bytes at `at` and returns where they start.
+priv fn place(mut at: u64, n: u64) -> u64 {
+    let x = at
+    at += up256(n)
+    x
+}
+
+/// Layers 5, 11, 17, and 23 read all keys. The others read the last 1,024.
+pub fn ink_full(layer: u64) -> bool { layer % 6 == 5 }
+
+/// Byte offsets of the packed weights. The names of the second group are offsets inside a layer.
+@derive(Copy)
+pub struct InkWeights {
+    pub embed: u64, pub embed_norm: u64, pub norm: u64, pub out_query: u64, pub head: u64, pub layers: u64
+    pub proj: u64, pub wo: u64, pub gate: u64, pub gate_bias: u64, pub attn_norm: u64, pub mlp_norm: u64, pub q_scale: u64, pub r_scale: u64
+    pub rel: u64, pub k_conv: u64, pub v_conv: u64, pub attn_conv: u64, pub mlp_conv: u64, pub attn_query: u64, pub mlp_query: u64, pub msg_query: u64
+    pub ctrl_down: u64, pub ctrl_up: u64, pub amax13: u64, pub den13: u64, pub amax2: u64, pub den2: u64, pub w13: u64
+}
+
+pub fn InkWeights.new() -> InkWeights {
+    let d = INK_D
+    let g: u64 = 0
+    let embed = place(mut g, INK_VOCAB_ROWS * d * 2)
+    let embed_norm = place(mut g, d * 2)
+    let norm = place(mut g, d * 2)
+    let out_query = place(mut g, d * 4)
+    let head = place(mut g, INK_VOCAB_ROWS * d * 2)
+    let l: u64 = 0
+    let proj = place(mut l, 8672 * d * 2)
+    let wo = place(mut l, d * 3072 * 2)
+    let gate = place(mut l, 128 * d * 2)
+    let gate_bias = place(mut l, 128 * 4)
+    let attn_norm = place(mut l, 3 * d * 2)
+    let mlp_norm = place(mut l, d * 2)
+    let q_scale = place(mut l, 24 * 128 * 2)
+    let r_scale = place(mut l, 24 * 16 * 2)
+    let rel = place(mut l, 16 * 1024 * 2)
+    let k_conv = place(mut l, 4096 * 2)
+    let v_conv = place(mut l, 4096 * 2)
+    let attn_conv = place(mut l, d * 8)
+    let mlp_conv = place(mut l, d * 8)
+    let attn_query = place(mut l, 3 * d * 4)
+    let mlp_query = place(mut l, d * 4)
+    let msg_query = place(mut l, 4 * d * 4)
+    let ctrl_down = place(mut l, 4 * ink_ctrl_bytes())
+    let ctrl_up = place(mut l, 4 * ink_ctrl_bytes())
+    let amax13 = place(mut l, 512)
+    let den13 = place(mut l, 4)
+    let amax2 = place(mut l, 512)
+    let den2 = place(mut l, 4)
+    InkWeights {
+        embed, embed_norm, norm, out_query, head, layers: g,
+        proj, wo, gate, gate_bias, attn_norm, mlp_norm, q_scale, r_scale, rel, k_conv, v_conv, attn_conv, mlp_conv, attn_query, mlp_query, msg_query,
+        ctrl_down, ctrl_up, amax13, den13, amax2, den2, w13: l,
+    }
+}
+
+/// Bytes of one message controller product.
+pub fn ink_ctrl_bytes() -> u64 { 64 * 2 * INK_D * 2 }
+
+priv fn codes13(fp8: bool) -> u64 { 128 * INK_D * (if fp8 { INK_D } else { INK_D / 2 }) }
+priv fn scales13(fp8: bool) -> u64 { 128 * INK_D * (if fp8 { INK_D / 32 } else { INK_D / 16 }) }
+
+/// Offsets inside a layer: the scales of W13, then the codes and the scales of W2.
+pub fn InkWeights.s13(w: InkWeights, fp8: bool) -> u64 { w.w13 + codes13(fp8) }
+pub fn InkWeights.w2(w: InkWeights, fp8: bool) -> u64 { w.s13(fp8) + scales13(fp8) }
+pub fn InkWeights.s2(w: InkWeights, fp8: bool) -> u64 { w.w2(fp8) + codes13(fp8) / 2 }
+priv fn InkWeights.layer_bytes(w: InkWeights, fp8: bool) -> u64 { w.s2(fp8) + scales13(fp8) / 2 }
+
+/// The start of a layer. Layer 24 is the end of the weights.
+pub fn InkWeights.layer(w: InkWeights, l: u64) -> u64 {
+    let small = std.num.min(l, INK_FP8_LAYER)
+    w.layers + small * w.layer_bytes(false) + (l - small) * w.layer_bytes(true)
+}
+
+/// Byte offsets of the scratch that the host reads, and where the caches start.
+@derive(Copy)
+pub struct InkScratch { pub xin: u64, pub att: u64, pub wo: u64, pub aout: u64, pub min: u64, pub rlog: u64, pub ids: u64, pub gamma: u64, pub o13: u64, pub o2: u64, pub logits: u64, pub caches: u64 }
+
+pub fn InkScratch.new() -> InkScratch {
+    let d = INK_D
+    let r = INK_ROWS
+    let a: u64 = 0
+    let _stack = place(mut a, 7 * r * d * 2)
+    let xin = place(mut a, 3 * r * d * 2)
+    let _dest = place(mut a, 4 * r * d * 4)
+    let _pdest = place(mut a, r * d * 4)
+    let _msg = place(mut a, 4 * r * d * 4)
+    let _pair = place(mut a, 4 * r * d * 4)
+    let _hid = place(mut a, 4 * r * 64 * 2)
+    let _gf = place(mut a, 4 * r * d * 8)
+    let _proj = place(mut a, r * 8672 * 2)
+    let _qc = place(mut a, r * 3072 * 2)
+    let _rel = place(mut a, r * 24 * 1024 * 2)
+    let _pm = place(mut a, r * INK_LEAVES * 24 * 8)
+    let _pu = place(mut a, r * INK_LEAVES * 3072 * 4)
+    let att = place(mut a, r * 3072 * 2)
+    let wo = place(mut a, r * d * 2)
+    let aout = place(mut a, r * d * 2)
+    let min = place(mut a, r * d * 2)
+    let rlog = place(mut a, r * 128 * 4)
+    let ids = place(mut a, r * 8 * 4)
+    let gamma = place(mut a, r * 8 * 4)
+    let _rs13 = place(mut a, r * 8 * 4)
+    let _rs2 = place(mut a, r * 8 * 4)
+    let _xc = place(mut a, r * d)
+    let _xs = place(mut a, r * 144)
+    let _jobs = place(mut a, 256 * 64)
+    let o13 = place(mut a, r * 8 * d * 2)
+    let _ac = place(mut a, r * 8 * 1152)
+    let _as = place(mut a, r * 8 * 72)
+    let o2 = place(mut a, r * 8 * d * 2)
+    let logits = place(mut a, r * INK_VOCAB_ROWS * 4)
+    InkScratch { xin, att, wo, aout, min, rlog, ids, gamma, o13, o2, logits, caches: a }
+}
+
+/// What `ik_layout` writes, in its order.
+pub fn ink_layout_words(w: InkWeights, s: InkScratch) -> Vec<u64> {
+    [
+        w.embed, w.embed_norm, w.norm, w.out_query, w.head, w.layers, w.layer(1), w.layer(20), w.layer(21), w.layer(24),
+        w.proj, w.wo, w.gate, w.gate_bias, w.attn_norm, w.mlp_norm, w.q_scale, w.r_scale, w.rel, w.k_conv, w.v_conv,
+        w.attn_conv, w.mlp_conv, w.attn_query, w.mlp_query, w.msg_query, w.ctrl_down, w.ctrl_up, w.amax13, w.den13, w.amax2,
+        w.den2, w.w13, w.s13(false), w.w2(false), w.s2(false), w.s13(true), w.w2(true), w.s2(true),
+        s.xin, s.rlog, s.ids, s.logits, s.caches,
+    ]
+}
+
+/// One entry of the layout table that the kernels read: a cache of `agents` streams with `positions` each.
+@derive(Copy)
+pub struct InkCache { pub off: u64, pub len: u64, pub agents: u64, pub positions: u64 }
+
+/// The six caches, in the order of the TAB_ constants: keys and values of the FULL visits (prefix, tails) and the SWA visits
+/// (prefix, tails), then the convolution history (prefix, tails).
+@derive(Copy)
+pub struct InkCaches { pub all: [InkCache; 6], pub end: u64 }
+
+/// Lays the caches out from byte `at`. `run` is the most tokens of one agent in one step.
+pub fn InkCaches.new(at: u64, prefix_cap: u64, agents: u64, tail_cap: u64, run: u64) -> InkCaches {
+    let a = at
+    let ring: u64 = 64
+    while ring < tail_cap && ring < 2048 { ring *= 2 }
+    let conv_ring: u64 = if run > 8 { 256 } else { 16 }
+    let full_prefix = InkCache { off: 0, len: 8 * 4096 * prefix_cap, agents: 1, positions: prefix_cap }
+    let full_tail = InkCache { off: 0, len: 8 * 4096 * agents * tail_cap, agents, positions: tail_cap }
+    let swa_prefix = InkCache { off: 0, len: 40 * 4096 * 2048, agents: 1, positions: 2048 }
+    let swa_tail = InkCache { off: 0, len: 40 * 4096 * agents * ring, agents, positions: ring }
+    let conv_prefix = InkCache { off: 0, len: INK_VISITS * 256 * CONV_WIDTH * 2, agents: 1, positions: 256 }
+    let conv_tail = InkCache { off: 0, len: INK_VISITS * agents * conv_ring * CONV_WIDTH * 2, agents, positions: conv_ring }
+    let all = [full_prefix, full_tail, swa_prefix, swa_tail, conv_prefix, conv_tail]
+    for i in 0u64..6 { all[i].off = place(mut a, all[i].len) }
+    InkCaches { all, end: a }
+}
+
+/// The table as bytes: 48 per entry (offset, length, then 8 words).
+pub fn InkCaches.bytes(c: InkCaches) -> Vec<u8> {
+    let b = std.bytes.Bytes.new()
+    for e in c.all {
+        b.push_u64_le(e.off)
+        b.push_u64_le(e.len)
+        for x in [0u32, 0u32, e.agents.to_u32(), e.positions.to_u32(), 0u32, 0u32, 0u32, 0u32] { b.push_u32_le(x) }
+    }
+    std.bytes.Bytes.into_vec(move b)
+}

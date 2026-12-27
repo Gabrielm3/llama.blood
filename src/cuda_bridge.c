@@ -270,6 +270,53 @@ int32_t bc_map_file(uint64_t dev, const uint8_t *path, size_t path_len, uint64_t
     *out_buf = bc_handle(b); *out_file_len = (uint64_t)st.st_size;
     return 0;
 }
+// Copies bytes of a file to a buffer. Several threads read, because a network volume answers one at a time slowly.
+enum { BC_READERS = 8, BC_READ_BYTES = 16 << 20 };
+typedef struct { bc_dev *dev; CUdeviceptr to; int fd; uint64_t off, len; _Atomic uint64_t next; atomic_int failed; char err[256]; } bc_upload;
+static void bc_upload_fail(bc_upload *u, const char *what) {
+    if (atomic_exchange(&u->failed, 1) == 0) snprintf(u->err, sizeof u->err, "%s", what);
+}
+static void *bc_upload_run(void *arg) {
+    bc_upload *u = arg;
+    void *block = NULL;
+    if (cu.cuCtxSetCurrent(u->dev->ctx) != 0 || cu.cuMemAllocHost(&block, u->len < BC_READ_BYTES ? u->len : BC_READ_BYTES) != 0) {
+        bc_upload_fail(u, "cannot get pinned memory");
+        return NULL;
+    }
+    while (!atomic_load(&u->failed)) {
+        const uint64_t at = atomic_fetch_add(&u->next, BC_READ_BYTES);
+        if (at >= u->len) break;
+        const size_t want = u->len - at < BC_READ_BYTES ? (size_t)(u->len - at) : BC_READ_BYTES;
+        size_t have = 0;
+        while (have < want) {
+            const ssize_t n = pread(u->fd, (uint8_t *)block + have, want - have, (off_t)(u->off + at + have));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { bc_upload_fail(u, n < 0 ? strerror(errno) : "the file ends early"); break; }
+            have += (size_t)n;
+        }
+        if (have == want && cu.cuMemcpyHtoD(u->to + at, block, want) != 0) bc_upload_fail(u, "cuMemcpyHtoD failed");
+    }
+    cu.cuMemFreeHost(block);
+    return NULL;
+}
+int32_t bc_upload_range(uint64_t dst, uint64_t dst_off, const uint8_t *path, size_t path_len, uint64_t file_off, uint64_t len) {
+    bc_buf *b = bc_get(dst, BC_BUF);
+    if (!b || b->map) return bc_fail("file upload without a buffer");
+    if (dst_off > b->len || len > b->len - dst_off) return bc_fail("file upload out of range");
+    char p[4096];
+    if (path_len >= sizeof p) return bc_fail("path too long");
+    memcpy(p, path, path_len); p[path_len] = 0;
+    if (len == 0) return 0;
+    bc_upload u = { .dev = b->dev, .to = b->ptr + dst_off, .fd = open(p, O_RDONLY | O_CLOEXEC), .off = file_off, .len = len };
+    if (u.fd < 0) return bc_fail(strerror(errno));
+    pthread_t t[BC_READERS];
+    int n = 0;
+    while (n < BC_READERS - 1 && (uint64_t)(n + 1) * BC_READ_BYTES < len && pthread_create(&t[n], NULL, bc_upload_run, &u) == 0) n++;
+    bc_upload_run(&u);
+    for (int i = 0; i < n; i++) pthread_join(t[i], NULL);
+    close(u.fd);
+    return atomic_load(&u.failed) ? bc_fail(u.err) : 0;
+}
 int32_t bc_buffer_new(uint64_t dev, uint64_t len, uint64_t *out_buf) {
     bc_buf *b = NULL;
     if (bc_alloc(dev, len, &b) != 0) return -1;
@@ -350,10 +397,20 @@ int32_t bc_library_new(uint64_t dev, uint64_t *out_lib) {
     return bc_fail("built without CUDA kernels: run tools/build_cuda.sh, then build again");
 #endif
 }
+// The Inkling 2 kernels take 4 buffers. Their block sizes, from kernels/cuda/inkling/*.cu.
+static const struct { const char *name; uint32_t block; } bc_ink[] = {
+    {"ik_pack", 256}, {"ik_pack_check", 256}, {"ik_layout", 256}, {"ik_embed", 288}, {"ik_mid", 288}, {"ik_post", 288}, {"ik_ctrl_down", 256},
+    {"ik_ctrl_up", 128}, {"ik_ctrl_blend", 288}, {"ik_proj_t1", 128}, {"ik_proj_t4", 128}, {"ik_pro", 128}, {"ik_attn_shared_b5", 64},
+    {"ik_attn_shared_b8", 128}, {"ik_attn_shared_b16", 192}, {"ik_attn_own", 64}, {"ik_merge", 96}, {"ik_wo_t1", 128}, {"ik_wo_t4", 128},
+    {"ik_router_t1", 128}, {"ik_router_t4", 128}, {"ik_route", 160}, {"ik_group", 128}, {"ik_up_nv4", 128}, {"ik_up_mx8", 128}, {"ik_act", 96},
+    {"ik_down_nv4", 128}, {"ik_down_mx8", 128}, {"ik_head_t1", 128}, {"ik_head_t4", 128}, {"ik_argmax", 1024},
+};
 // Maps each kernel name to its parameter-vs-buffer bitmask and required block geometry (matches common.cuh).
 static int bc_kernel_contract(const char *s, const uint32_t consts[5], uint32_t *words_mask,
                               uint32_t *req_tx, uint32_t *req_ty, uint32_t *req_tz) {
     *req_ty = 1; *req_tz = 1;
+    for (size_t i = 0; i < sizeof bc_ink / sizeof bc_ink[0]; i++)
+        if (strcmp(s, bc_ink[i].name) == 0) { *words_mask = 0; *req_tx = bc_ink[i].block; return 1; }
     if (strncmp(s, "mul_mm_pre_", 11) == 0) { *words_mask = 1u << 3; *req_tx = 256; return 1; }
     if (strncmp(s, "mul_mm_dec_", 11) == 0) {
         *words_mask = 1u << 3;

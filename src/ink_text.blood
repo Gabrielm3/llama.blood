@@ -1,0 +1,137 @@
+/// `generate` and `agents` with `--inkling`: greedy text from Inkling 2 Mini.
+namespace bcpp
+
+/// The model ends its message with this token.
+priv const INK_EOS: u32 = 200006
+
+priv struct InkMade { tokens: Vec<Vec<u32>>, shared: u64, vram: u64, fill_ns: u64, decode_ns: u64, steps: u64 }
+
+/// Up to `n` greedy tokens after each prompt. The tokens that all prompts start with run once, and every agent reads them.
+/// With `stream`, the text of the first prompt is written as it arrives.
+priv fn complete(g: Gpu, m: InkModel, tok: Tokenizer, prompts: [Vec<u32>], n: u32, stream: bool) -> InkMade needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let na = prompts.len()
+    if na == 0 { fail GpuError { message: "there are no prompts" } }
+    let least = prompts[0].len()
+    let most: u64 = 0
+    for p in prompts {
+        least = std.num.min(least, p.len())
+        most = std.num.max(most, p.len())
+    }
+    if least == 0 { fail GpuError { message: "a prompt has no tokens" } }
+    // The last token of each prompt goes through the first decode step.
+    let np: u64 = 0
+    while np + 1 < least && all_have(prompts, np) { np += 1 }
+    let gr = InkGraph.open(m, np, na, most - np + n.to_u64(), 8)?
+    if na > 8 { gr.wide = 16 }
+    let vram = g.info(2)
+    let t0 = std.perf.now_ns()
+    gr.fill(INK_PREFIX, 0, prompts[0][0..np], 0, INK_FILL)?
+    let own: Vec<Vec<u32>> = []
+    for p in prompts {
+        let v: Vec<u32> = [p[i] for i in np..p.len()]
+        own.push(v)
+    }
+    gr.fill_agents(own, np)?
+    let t1 = std.perf.now_ns()
+    let made: Vec<Vec<u32>> = []
+    for _a in 0u64..na {
+        let none: Vec<u32> = []
+        made.push(none)
+    }
+    let live: Vec<u64> = [a for a in 0u64..na]
+    let feed: Vec<u32> = [prompts[a][prompts[a].len() - 1] for a in 0u64..na]
+    let dec = Utf8Decoder.new()
+    let steps: u64 = 0
+    while steps < n.to_u64() && live.len() > 0 {
+        let rows: Vec<InkRow> = [InkRow { agent: a.to_u32(), pos: (prompts[a].len() - 1 + steps).to_u32(), prefix_len: np.to_u32(), token: feed[a], depth: 0 } for a in live]
+        gr.step(rows, INK_DECODE)?
+        let best = gr.outputs(rows.len())?
+        steps += 1
+        let next: Vec<u64> = []
+        for i in 0u64..live.len() {
+            let a = live[i]
+            let t = best[i].id
+            if t == INK_EOS { continue }
+            feed[a] = t
+            made[a].push(t)
+            next.push(a)
+            if stream { write_text(dec.push(tok.token_bytes(t)))? }
+        }
+        live = next
+    }
+    if stream { write_text("${dec.finish()}\n")? }
+    let t2 = std.perf.now_ns()
+    gr.close()
+    InkMade { tokens: made, shared: np, vram, fill_ns: t1 - t0, decode_ns: t2 - t1, steps }
+}
+
+/// Whether all prompts have the same token at `i`.
+priv fn all_have(prompts: [Vec<u32>], i: u64) -> bool {
+    for p in prompts { if p[i] != prompts[0][i] { return false } }
+    true
+}
+
+priv fn write_text(text: str) needs { std.sys.Stdio } fails { GpuError } {
+    try { std.sys.Stdio.write_out(std.bytes.of_str(text))? } catch { std.sys.IoError { .. } => fail GpuError { message: "cannot write to stdout" } }
+}
+
+priv const INK_GENERATE: str = "usage: blood_cpp generate MODEL_DIR (--file PROMPT | --prompt TEXT) -n N --inkling [--chat [--system TEXT] [--effort none|minimal|low|medium|high|xhigh|max]] [--json]"
+priv const INK_AGENTS: str = "usage: blood_cpp agents MODEL_DIR --prefix FILE --suffixes FILE -n N --inkling [--json]"
+
+/// Runs `generate` or `agents`, as `args[0]` says. Greedy only.
+pub fn ink_text(args: [str]) needs { GpuSys, std.sys.Fs, std.sys.Stdio } fails { GpuError } {
+    let many = args[0] == "agents"
+    let usage = if many { INK_AGENTS } else { INK_GENERATE }
+    let known: Vec<str> = if many { ["--prefix", "--suffixes", "-n"] } else { ["--file", "--prompt", "-n", "--system", "--effort"] }
+    let given: Map<str, str> = Map.new<str, str>()
+    let json = false
+    let chat = false
+    let i: u64 = 2
+    while i < args.len() {
+        let f = args[i].clone()
+        if f == "--json" { json = true } else if f == "--chat" && !many { chat = true } else {
+            if !known.contains(f) || i + 1 == args.len() { fail GpuError { message: usage } }
+            given.insert(f, args[i + 1].clone())
+            i += 1
+        }
+        i += 1
+    }
+    let sources = if many { given.contains("--prefix") && given.contains("--suffixes") } else { given.contains("--file") != given.contains("--prompt") }
+    let .Some(count) = given.lookup("-n") else { fail GpuError { message: usage } }
+    if args.len() < 2 || !sources { fail GpuError { message: usage } }
+    if (given.contains("--system") || given.contains("--effort")) && !chat { fail GpuError { message: "--system and --effort need --chat" } }
+    let n = std.num.parse_u32(count) catch { _ => fail GpuError { message: "-n wants a number, got $count" } }
+    let tok = Tokenizer.from_json("${args[1]}/tokenizer.json")?
+    let prompts: Vec<Vec<u32>> = []
+    if many {
+        // Whole prompts are encoded, so that the tokens where the texts meet are those of the joined text.
+        let prefix = read_file(given.get("--prefix") ?? "")?
+        for s in parse_suffixes_json(read_file(given.get("--suffixes") ?? "")?)? { prompts.push(tok.encode("$prefix$s", false)) }
+    } else {
+        let text = if given.lookup("--prompt") is .Some(t) { t.clone() } else { read_file(given.get("--file") ?? "")? }
+        if chat {
+            let msgs: Vec<InkMsg> = []
+            if given.lookup("--system") is .Some(t) { msgs.push(InkMsg { role: ChatRole.System, text: t.clone() }) }
+            msgs.push(InkMsg { role: ChatRole.User, text })
+            prompts.push(ink_chat_encode(tok, msgs, "", given.get("--effort") ?? "")?)
+        } else { prompts.push(tok.encode(text, false)) }
+    }
+    let g = Gpu.open()?
+    let m = InkModel.open(g, args[1], false)?
+    let r = complete(g, m, tok, prompts, n, !json && !many)?
+    if json {
+        let ts: str = ""
+        for a in 0u64..r.tokens.len() { ts.push("${if a > 0 { ", " } else { "" }}${json_ids(r.tokens[a])}") }
+        let head = if many { "" } else { "\"prompt_ids\": ${json_ids(prompts[0])}, " }
+        write_text("{$head\"shared\": ${r.shared}, \"tokens\": [$ts], \"fill_ms\": ${ms(r.fill_ns)}, \"decode_ms\": ${ms(r.decode_ns)}, \"steps\": ${r.steps}, \"vram_bytes\": ${r.vram}}\n")?
+    } else if many {
+        for a in 0u64..r.tokens.len() {
+            let dec = Utf8Decoder.new()
+            let text = dec.push(tok.decode(r.tokens[a]))
+            write_text("--- agent $a ---\n$text${dec.finish()}\n")?
+        }
+    }
+    let total: u64 = 0
+    for v in r.tokens { total += v.len() }
+    std.sys.Stdio.eprintln("${prompts.len()} prompts with ${r.shared} shared tokens, fill ${ms(r.fill_ns)} ms, $total tokens in ${ms(r.decode_ns)} ms, ${per_sec(total, r.decode_ns)} tok/s")
+}
